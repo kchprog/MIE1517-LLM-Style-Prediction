@@ -61,8 +61,9 @@
   - `.dev/cells/09b_discourse_extract.py`
   - `.dev/cells/09c_mlp_defs.py`
   - `.dev/cells/09d_qwen7b_run.py`
+  - `.dev/cells/09e_pool_pretrain_grid.py` *(two-stage Community Open Pool pretraining + AdamW fine-tuning grid with `CosineAnnealingLR` and matched scratch comparison)*
   - `.dev/cells/10_mirror_supcon.py` *(implemented with Gemini 4 Neon upon request after Socratic co-design of prompt-grouped batching, weighted mirror margin, and hypersphere vs. Euclidean geometry; wrapped in `run_mirror_supcon_arm()`)*
-  - `.dev/cells/11_main.py` *(single `main()` driver calling `run_qwen_probe_arm()` and `run_mirror_supcon_arm()`)*
+  - `.dev/cells/11_main.py` *(single `main()` driver calling `run_qwen_probe_arm()`, `run_pool_pretrain_arm()`, and `run_mirror_supcon_arm()`)*
 - **Non-destructive maintenance & documentation edits by Gemini 4 Neon:**
   - Added Google Drive startup caching (`FEAT_DIR`, `KAGGLEHUB_CACHE`, `HF_HOME`) in `.dev/cells/01_config.py` and fast shard-cache reload (`load_or_extract_sharded`) in `09b`/`09d`.
   - Commented out earlier top-level experiment runs (preserving all original helpers) in `.dev/cells/01_config.py`, `03_sweep.py`, `04_pool.py`, `05_pool_probe.py`, `07_finetune_run.py`, `08_scaling.py`; updated `.dev/cells/00_header.md` and `.dev/build_and_test.py` (dynamic slice end-index fix) and rebuilt `name_that_llm.ipynb`.
