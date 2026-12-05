@@ -76,12 +76,31 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 
 ---
 
-## 5. Upcoming Experiments (Fill In After Colab Runs)
+## 5. Real `Qwen3-8B-Base` Runs (`FAST_DEBUG = True`: 20 Prompts = 360 Passages, `MAX_LEN = 256`)
+
+> **Setup:** 75/25 prompt-grouped split (`270` train / `90` val passages across 18 classes = 5 val passages/class), `540` Community Pool passages (`30/label`), `Qwen/Qwen3-8B-Base` (`DEPTH_FRACS = (0.14, 0.35, 0.65, 1.0)`). **Total Colab wall-clock runtime:** ~10 min end-to-end (cold start: model load + 900 passages extracted + 8-config AdamW grid + Mirror-SupCon; subsequent restarts hit Drive shard cache in seconds).
+
+| Experiment | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Train Bal Acc | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Matched Scratch `128->32` MLP** (`drop=0.35, wd=0.01, lr=1e-3`) | **0.2889** | 0.8318 | — | — | ~1.000 | Strong overfitting (train loss ~0.35 vs. val loss ~2.28) |
+| **AdamW Pool$\to$Real Best Bal Acc** (`drop=0.35, wd=0.01, ft_lr=3e-4`) | 0.2444 | 0.8008 | 0.4600 | 0.8331 | 0.2778 | Peaked at `best_epoch=1`; lower val loss (~2.18) than scratch across all 25 epochs |
+| **AdamW Pool$\to$Real Best AUROC** (`drop=0.50, wd=0.05, ft_lr=3e-4`) | 0.2333 | **0.8380** | **0.4800** | **0.8556** | 0.7185 | Best calibration/ranking & lab separation (`best_epoch=18`); much less memorization |
+| **Mirror-SupCon (`cosine`, $\tau=0.1, w_m=2.0$) $\to$ 32-D Prototype** | 0.1778 | 0.8063 | 0.3667 | 0.8326 | — | Val style–topic gap = **`+0.319`** (`pos=0.778`, `mir=0.459`); evaluated at ep 40 (val loss bottomed at ep ~11) |
+| **Mirror-SupCon $\to$ 128-D Intermediate Prototype ($h_{128}$)** | 0.1889 | 0.8178 | 0.3733 | **0.8551** | — | Confirmed SimCLR prediction: $h_{128}$ beat final 32-D $z$ on both Model & Lab AUROC |
+| **Mirror-SupCon $\to$ 32-D Logistic Probe** | 0.2000 | 0.7903 | 0.4500 | 0.8364 | — | Beat cosine prototype on argmax (+2.2 pp model, +8.3 pp lab) |
+
+### Key Diagnostic Takeaways from `FAST_DEBUG` Curves
+1. **Pool pretraining + higher dropout (`0.50`) improved probability ranking & calibration:** Even though 90-sample argmax `bal_acc` is noisy (1 passage = 1.11 pp), `Pool -> Real` held strictly lower validation cross-entropy (~2.18 vs. ~2.28) than `Scratch` across all 25 epochs, and `drop=0.50, wd=0.05, ft_lr=3e-4` hit the top **OvR AUROC (`0.8380`)** and **Lab AUROC (`0.8556`)**.
+2. **Mirror-SupCon overfit after Epoch ~11–12:** Val SupCon loss dropped sharply from `~7.8 -> ~4.55` by Epoch 11, then climbed back to `~5.20` by Epoch 40 while train loss kept falling to `3.4`. Adding `argmin(val_loss)` early-stop checkpointing is an immediate free win before scaling to the full 2,699 passages.
+3. **Every geometric prediction held on real data:** Positive cross-prompt cosine (`0.778`) cleanly exceeded same-prompt mirror cosine (`0.459`, gap `+0.319`); intermediate `128-D` $h_{128}$ beat `32-D` $z$ on AUROC (`0.8178 / 0.8551`); and the 32-D Logistic Probe beat Cosine Prototype on argmax (`0.4500` vs `0.3667` lab).
+
+---
+
+## 6. Full-Dataset Upcoming Runs (`FAST_DEBUG = False`, $N = 2{,}699$, `MAX_LEN = 512`)
 
 | Experiment | Split & Token Budget | Balanced Acc | Lab Bal Acc | Macro OvR AUROC | Lab OvR AUROC |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `Qwen3-8B` Linear Probe (best layer) | 5-fold `GroupKFold`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B` Single-Layer `128->32` MLP | 5-fold `GroupKFold`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B` Multi-Depth + Discourse $\to$ In-Fold PLS-DA + MLP | 5-fold `GroupKFold`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B` Multi-Depth + Discourse $\to$ End-to-End MLP | 5-fold `GroupKFold`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-0.6B/8B` Micro-Signal BiLSTM (1D / 4D) | 5-fold `GroupKFold`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
+| `Qwen3-8B-Base` Linear Probe (best early layer) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
+| `Qwen3-8B-Base` `128->32` MLP (Scratch vs. Pool$\to$Real) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
+| `Qwen3-8B-Base` Multi-Depth + Discourse (PLS-DA + MLP) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
+| `Qwen3-8B-Base` Mirror-SupCon (best val-loss ckpt) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
