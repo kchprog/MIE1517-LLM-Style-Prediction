@@ -153,4 +153,22 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 | **Late Fusion Linear (`0.45 L5 + 0.30 L23 + 0.25 Char-TFIDF`)** | 0.4444 | 0.9043 | 0.6121 | 0.9201 | Pure linear/TF-IDF ensemble (+18.27 pp over Naive Word TF-IDF) |
 | **Truncated `L0..6` QLoRA (`r=8`, GradCache `mb=6`, `MAX_LEN=256`, 3 ep)** | 0.3041 | 0.8773 | 0.4568 | 0.8977 | 1.28M trainable params (`437.6s`, 9.93 GB VRAM); still climbing steeply (`0.164->0.250->0.304`), `mir_gap=+0.188`, `sib_gap=-0.016`; +TF-IDF blend `0.3377 / 0.8886` |
 
+---
+
+## 7. Branch `exp/learned-router-dimred` — Clean 4-Signal Core, Shrinkage LDA & OOF Learned Router (`N = 2,699`)
+
+> **Setup:** Dropped excess engineered features (`sent_std`, `close_open`, `d_mean`, `geom`, `lm_stats`), keeping only the 4 clean signals (`Qwen L5`, `Qwen L23`, `Char TF-IDF`, `21-dim Stylometrics`). Dimensionality reduction fit strictly on `mirror_pool7956 + tr_idx`; routers fit strictly on leak-free 5-fold prompt-grouped OOF predictions on `tr_idx` and evaluated once on `va_idx` (`684` passages).
+
+| Experiment (Branch `exp/learned-router-dimred`) | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Whitened PCA-256: L5 / L23 / Late Fusion (0.6/0.4)** | 0.3772 / 0.3611 / 0.4137 | 0.8991 / 0.8874 / 0.9069 | 0.4871 / 0.4971 / 0.4980 | 0.9197 / 0.9051 / 0.9255 | Unsupervised PCA discards low-variance intra-lab sibling directions (-3.8 pp vs Raw) |
+| **Shrinkage LDA (`4096->18`): L5 / L23 alone** | 0.4459 / 0.4371 | 0.9020 / 0.9171 | 0.6559 / 0.6414 | 0.9141 / 0.9296 | Closed-form Ledoit-Wolf Mahalanobis projection analytically whitens topic variance |
+| **Shrinkage LDA: Concat `L5+L23` (`36-D`)** | 0.4649 | 0.9231 | 0.6564 | 0.9380 | Compact 36-D concat beats all prior neural MLPs |
+| **Shrinkage LDA: `L5+L23` Late Fusion (`0.6/0.4`)** | 0.4678 | 0.9270 | 0.6805 | 0.9397 | +1.60 pp bal_acc & +2.28 pp lab_bal over previous best with zero neural training |
+| **Static Log-Prob (`0.45 L5 + 0.25 L23 + 0.20 TF-IDF + 0.10 Style`)** | 0.4839 | 0.9283 | 0.6768 | 0.9409 | +3.21 pp over prior best (`0.4518`) |
+| **Final-Stage PLS-DA (`72-D -> 16-D`) + LogReg** | 0.4678 | 0.9255 | 0.6419 | 0.9421 | Compressing 72 OOF log-probs to 16 PLS dims trails direct calibrated fusion |
+| **Final-Stage Meta-LogReg (`72-D` OOF log-probs)** | 0.4737 | 0.9303 | 0.6296 | 0.9454 | Strong AUROC (`0.9303` / `0.9454`), slightly noisier argmax |
+| **Learned Input-Conditioned Router (OOF-fit, 12 meta-dims)** | 0.4883 | 0.9253 | 0.6616 | 0.9357 | Shifts weight on long passages (`L5: 0.099->0.195`, `L23: 0.181->0.229`, `TF-IDF: 0.604->0.477`) |
+| **Learned Temp-Calibrated Static Blend (OOF-fit, 8 params)** | **0.4898** | **0.9339** | **0.6807** | **0.9468** | **New all-time high across ALL 4 metrics (+22.8 pp over Word TF-IDF, +16.1 pp over Char TF-IDF)**; learned `w=[0.168, 0.255, 0.427, 0.149]`, `T=[0.696, 0.728, 0.483, 0.606]` |
+
 - **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
