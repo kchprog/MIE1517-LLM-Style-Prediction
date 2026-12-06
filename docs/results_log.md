@@ -94,13 +94,51 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 2. **Mirror-SupCon overfit after Epoch ~11–12:** Val SupCon loss dropped sharply from `~7.8 -> ~4.55` by Epoch 11, then climbed back to `~5.20` by Epoch 40 while train loss kept falling to `3.4`. Adding `argmin(val_loss)` early-stop checkpointing is an immediate free win before scaling to the full 2,699 passages.
 3. **Every geometric prediction held on real data:** Positive cross-prompt cosine (`0.778`) cleanly exceeded same-prompt mirror cosine (`0.459`, gap `+0.319`); intermediate `128-D` $h_{128}$ beat `32-D` $z$ on AUROC (`0.8178 / 0.8551`); and the 32-D Logistic Probe beat Cosine Prototype on argmax (`0.4500` vs `0.3667` lab).
 
+### 5b. Local RTX 5070 Run — `lm_head` Stats, Mirror-SupCon Early-Stop, Stylometrics & Log-Prob Blends (`FAST_DEBUG = True`)
+
+> **Setup:** Local NVIDIA GeForce RTX 5070 (12 GB, CUDA 12.8), `Qwen/Qwen3-8B-Base` (4-bit NF4), same 75/25 prompt-grouped split (`270` train / `90` val, `540` Community Pool, `MAX_LEN = 256`). **Wall-clock:** `156.3s` cold extraction + all 4 arms; `25.5s` on shard cache hit.
+
+| Experiment | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`lm_head` logit stats only (12 dims, Linear)** | 0.0889 | 0.6077 | 0.2000 | 0.5842 | Weak standalone signal (12 global scalars too coarse alone) |
+| **Linear probe — Layer 5 / 13 / 23 / 36** | **0.2889** / 0.2000 / 0.2778 / 0.2778 | **0.8434** / 0.7973 / 0.8400 / 0.7992 | 0.4167 / 0.4450 / **0.5400** / 0.4883 | **0.8593** / 0.8391 / 0.8587 / 0.8344 | Layer 5 leads model-level; Layer 23 leads lab argmax (`0.5400`) |
+| **`128->32` MLP (best Layer 5)** | **0.3222** | 0.8499 | 0.4850 | **0.8889** | Highest single-model `lab_auroc` (`best_epoch=34`) |
+| **Multi-depth + Discourse + `lm_head` (PLS-DA + MLP)** | 0.2889 | 0.8421 | 0.5117 | 0.8667 | `best_epoch=22`, `train=0.9222` |
+| **Multi-depth + Discourse + `lm_head` (End-to-end MLP)** | 0.3111 | 0.8111 | 0.4083 | 0.8495 | `best_epoch=7`, `train=0.9481` |
+| **AdamW Pool$\to$Real Best** (`drop=0.35, wd=0.01, ft_lr=3e-4`) | 0.2889 | **0.8608** | 0.4683 | 0.8629 | Beats Matched Scratch (`0.2667` / `0.8308`) by +3.00 pp AUROC (`pool_only=0.1889`) |
+| **Mirror-SupCon (`argmin(val_loss)` ep 15, `val_loss=4.478`) $\to$ 32-D LogReg** | 0.2556 | 0.8265 | 0.4850 | 0.8502 | Val geometry gap = `+0.103` (`pos=0.905`, `mir=0.802`); beats old ep-40 checkpoint (+5.6 pp bal_acc, +3.6 pp AUROC) |
+| **Stylometric 21-dim only (Linear)** | 0.1667 | 0.7596 | 0.3833 | 0.8264 | **21 features beat 200k-feature Char TF-IDF** on 270 train passages |
+| **Full-text Char TF-IDF (200k, LogReg)** | 0.1556 | 0.7574 | 0.3600 | 0.7830 | **63.3% val prediction disagreement** with Qwen Linear (strong orthogonality) |
+| **2-Way Log-Prob Blend (`0.5 Qwen-Lin + 0.5 TF-IDF`)** | 0.2889 | 0.8507 | 0.4233 | 0.8615 | +0.73 pp model AUROC over Qwen-Lin alone |
+| **3-Way Log-Prob Blend (`0.45 Qwen-Lin + 0.45 TF-IDF + 0.10 Style`)** | **0.3222** | 0.8574 | 0.4150 | **0.8762** | **+3.33 pp bal_acc, +1.40 pp model AUROC, +1.69 pp lab AUROC** over Qwen-Lin alone |
+| **3-Way Log-Prob Blend (`0.45 Qwen-MLP + 0.45 TF-IDF + 0.10 Style`)** | 0.2667 | 0.8346 | 0.3950 | 0.8733 | +3.92 pp model AUROC & +4.27 pp lab AUROC over Qwen-MLP (`drop=0.5`) alone |
+
+- **Top 10 Stylometric Features (Train ANOVA $F$-stat):** `em_dash_rate=7.9`, `word_len_mean=4.3`, `quote_rate=3.2`, `colon_rate=3.0`, `semicolon_rate=2.2`, `sent_len_std=2.2`, `hyphen_rate=2.1`, `word_len_std=2.1`, `sent_len_skew=1.3`, `mattr_50=1.0` (`mattr_50` outperformed both raw `ttr` and `mattr_30`).
+
 ---
 
-## 6. Full-Dataset Upcoming Runs (`FAST_DEBUG = False`, $N = 2{,}699$, `MAX_LEN = 512`)
+## 6. Full-Dataset Results (`FAST_DEBUG = False`, $N = 2{,}699$, `MAX_LEN = 512`)
 
-| Experiment | Split & Token Budget | Balanced Acc | Lab Bal Acc | Macro OvR AUROC | Lab OvR AUROC |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| `Qwen3-8B-Base` Linear Probe (best early layer) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B-Base` `128->32` MLP (Scratch vs. Pool$\to$Real) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B-Base` Multi-Depth + Discourse (PLS-DA + MLP) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
-| `Qwen3-8B-Base` Mirror-SupCon (best val-loss ckpt) | 75/25 `GroupShuffleSplit`, `MAX_LEN=512` | *TBD* | *TBD* | *TBD* | *TBD* |
+> **Setup:** Local NVIDIA GeForce RTX 5070 (12 GB, CUDA 12.8), `Qwen/Qwen3-8B-Base` (4-bit NF4), 75/25 prompt-grouped split (`2,015` train / `684` val passages across 18 classes), `4,500` Community Open Pool passages (`250/label`), `MAX_LEN = 512`. **Wall-clock:** `1117.3s` (18.6 min) cold extraction of all `7,199` passages + all four arms; all 15 shards now cached locally under `.dev/run/features/qwen7b_cache/`.
+
+| Experiment | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`lm_head` logit stats only (12 dims, Linear)** | 0.1272 | 0.6650 | 0.2561 | 0.6725 | `train=0.1633` (zero overfitting; weak standalone probability signal, >2× chance) |
+| **Stylometric 21-dim only (Linear)** | 0.2383 | 0.7925 | 0.3943 | 0.8143 | 4.3× chance from 21 hand-crafted features (`em_dash F=70.9`) |
+| **Full-text Char TF-IDF (200k, LogReg)** | 0.3289 | 0.8575 | 0.4511 | 0.8856 | **65.6% val prediction disagreement** with Qwen Linear |
+| **Linear probe — Layer 5 / 13 / 23 / 36** | **0.3962** / 0.3392 / 0.3830 / 0.3202 | **0.8858** / 0.8451 / 0.8742 / 0.8478 | **0.6092** / 0.5511 / 0.5879 / 0.5375 | **0.9004** / 0.8618 / 0.8923 / 0.8852 | Bimodal depth curve: **Layer 5 (`~14%`) #1**, Layer 23 (`~65%`) #2, final Layer 36 weakest |
+| **`128->32` MLP (best Layer 5, Scratch, `drop=0.35`)** | 0.4225 | 0.8993 | 0.6522 | 0.9224 | `best_epoch=27`, `train=0.9990` |
+| **Multi-depth + Discourse + `lm_head` (PLS-DA + MLP)** | 0.3874 | 0.8911 | 0.5803 | 0.9127 | `best_epoch=28`, `train=0.9146` |
+| **Multi-depth + Discourse + `lm_head` (End-to-end MLP)** | 0.3977 | 0.8953 | 0.6044 | 0.9180 | `best_epoch=13`, `train=0.9926` |
+| **Mirror-SupCon (`argmin(val_loss)` ep 8, `val_loss=3.824`) $\to$ 32-D LogReg** | 0.3129 | 0.8864 | 0.5739 | 0.9151 | Val cosine gap = **`+0.301`** (`pos=0.904`, `mir=0.603`); 32-D probe beats 4,096-D Linear on `lab_auroc` (`0.9151` vs `0.9004`); 128-D proto `0.2939`/`0.8754`, 32-D proto `0.2924`/`0.8705` |
+| **Community Pool Zero-Shot (`pool_only`, `drop=0.50`)** | 0.3406 | — | — | — | **Never saw a competition prompt**, yet beat full-text TF-IDF (`0.3289`) trained on real data |
+| **AdamW Pool$\to$Real Best (`drop=0.35, wd=0.05, ft_lr=3e-4`)** | **0.4313** | **0.9168** | **0.6577** | 0.9382 | **Best overall model** (`best_epoch=11`); beats Matched Scratch (`0.4123` / `0.9009`) by +1.90 pp bal & +1.59 pp AUROC |
+| **AdamW Pool$\to$Real (`drop=0.50, wd=0.05, ft_lr=3e-4`)** | 0.4196 | 0.9167 | 0.6215 | **0.9389** | Highest single-model `lab_auroc` (`best_epoch=20`, less memorization `train=0.8366`) |
+| **2-Way Log-Prob (`0.5 Qwen-Lin + 0.5 TF-IDF`)** | 0.4079 | 0.8951 | 0.5818 | 0.9122 | +1.17 pp bal_acc, +0.93 pp AUROC over Qwen-Lin |
+| **3-Way Log-Prob (`0.45 Qwen-Lin + 0.45 TF-IDF + 0.10 Style`)** | 0.4240 | 0.8978 | 0.5779 | 0.9157 | **+2.78 pp bal_acc, +1.20 pp AUROC, +1.53 pp lab AUROC** over Qwen-Lin |
+| **3-Way Log-Prob (`0.45 Qwen-MLP + 0.45 TF-IDF + 0.10 Style`)** | 0.4225 | 0.9146 | 0.5603 | 0.9368 | +0.73 pp bal_acc, +0.72 pp AUROC, +0.53 pp lab AUROC over Qwen-MLP (`0.4152`/`0.9074`) |
+| **2-Way Log-Prob (`0.65 Pool-MLP + 0.35 TF-IDF`)** | **0.4327** | 0.9208 | 0.6375 | 0.9409 | **Best 18-class `bal_acc`** (+0.14 pp bal, +0.40 pp AUROC over Pool-MLP alone) |
+| **3-Way Log-Prob (`0.55 Pool-MLP + 0.35 TF-IDF + 0.10 Style`)** | 0.4254 | **0.9221** | 0.6182 | **0.9421** | **Best 18-class AUROC (`0.9221`) & 6-Lab AUROC (`0.9421`)**; slight argmax dip reflects uncalibrated log-prob temperature |
+| **3-Way Log-Prob (`0.65 Pool-MLP + 0.25 TF-IDF + 0.10 Style`)** | 0.4240 | 0.9212 | 0.6397 | 0.9418 | Higher lab argmax than 0.55/0.35/0.10 while keeping >0.921 / >0.941 AUROC |
+
+- **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
