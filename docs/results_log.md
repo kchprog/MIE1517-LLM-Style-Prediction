@@ -140,9 +140,9 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 | **2-Way Log-Prob (`0.65 Pool-MLP + 0.35 TF-IDF`)** | **0.4327** | 0.9208 | 0.6375 | 0.9409 | **Best 18-class `bal_acc`** (+0.14 pp bal, +0.40 pp AUROC over Pool-MLP alone) |
 | **3-Way Log-Prob (`0.55 Pool-MLP + 0.35 TF-IDF + 0.10 Style`)** | 0.4254 | **0.9221** | 0.6182 | **0.9421** | **Best 18-class AUROC (`0.9221`) & 6-Lab AUROC (`0.9421`)**; slight argmax dip reflects uncalibrated log-prob temperature |
 | **3-Way Log-Prob (`0.65 Pool-MLP + 0.25 TF-IDF + 0.10 Style`)** | 0.4240 | 0.9212 | 0.6397 | 0.9418 | Higher lab argmax than 0.55/0.35/0.10 while keeping >0.921 / >0.941 AUROC |
-| **Stage 1 Sib-Mirror-SupCon (`7,956` complete mirrors, ep 5) $\to$ Frozen `h_256` Lin / MLP** | 0.2997 / 0.3070 | 0.8777 / 0.8830 | 0.5480 / 0.4932 | 0.9010 / 0.9050 | Val `pos_cos=0.932`, `mirror_cos=0.755` (`+0.177`), `intra-lab sib_mir_cos=0.952` (`-0.020`) |
-| **Stage 2b E2E Joint `CE + 0.25*SibMirrorSupCon` (`ft_lr=3e-4`, ep 15)** | **0.4444** | 0.9094 | 0.6224 | 0.9314 | **Best single model (`+1.31 pp` over Pool-MLP, `+11.55 pp` over TF-IDF)**; `gap=+0.259`, `sib_gap=-0.025` |
-| **2-Way Log-Prob (`0.65 Joint-SupCon + 0.35 TF-IDF`)** | **0.4488** | 0.9133 | 0.5842 | 0.9348 | **All-time best 18-class `bal_acc` (`0.4488`, `+11.99 pp` over TF-IDF)** |
-| **3-Way Log-Prob (`0.55 Joint-SupCon + 0.35 TF-IDF + 0.10 Style`)** | 0.4474 | 0.9145 | 0.5814 | 0.9362 | Keeps `0.4474` bal_acc while lifting model & lab AUROC |
+| **Stage 1 Sib-Mirror-SupCon (`7,956` complete-mirror pool, ep 5) $\to$ Frozen `h_256` Lin / MLP** | 0.2997 / 0.3070 | 0.8777 / 0.8830 | 0.5480 / 0.4932 | 0.9010 / 0.9050 | Val cosine: `pos=0.932`, `mirror=0.755` (`+0.177`), **`intra-lab sibling_mirror=0.952` (`-0.020`)** |
+| **Stage 2b E2E Joint (`CE + 0.25 * Sib-Mirror-SupCon`, `ft_lr=3e-4`, ep 15)** | **0.4444** | 0.9094 | 0.6224 | 0.9314 | **Best standalone model (+1.31 pp over Pool-MLP `0.4313`, +11.55 pp over TF-IDF)**; `mirror_gap=+0.259`, `sib_gap=-0.025` |
+| **2-Way Log-Prob (`0.65 Joint-SupCon + 0.35 TF-IDF`)** | **0.4488** | 0.9133 | 0.5842 | 0.9348 | **New all-time high 18-class `bal_acc` (`0.4488`, +12.0 pp over TF-IDF)** |
+| **3-Way Log-Prob (`0.55 Joint-SupCon + 0.35 TF-IDF + 0.10 Style`)** | 0.4474 | 0.9145 | 0.5814 | 0.9362 | +0.12 pp model AUROC & +0.14 pp lab AUROC over 2-way while holding `0.4474` bal_acc |
 
 - **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
