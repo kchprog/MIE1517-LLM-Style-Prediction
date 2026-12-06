@@ -144,5 +144,13 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 | **Stage 2b E2E Joint (`CE + 0.25 * Sib-Mirror-SupCon`, `ft_lr=3e-4`, ep 15)** | **0.4444** | 0.9094 | 0.6224 | 0.9314 | **Best standalone model (+1.31 pp over Pool-MLP `0.4313`, +11.55 pp over TF-IDF)**; `mirror_gap=+0.259`, `sib_gap=-0.025` |
 | **2-Way Log-Prob (`0.65 Joint-SupCon + 0.35 TF-IDF`)** | **0.4488** | 0.9133 | 0.5842 | 0.9348 | **New all-time high 18-class `bal_acc` (`0.4488`, +12.0 pp over TF-IDF)** |
 | **3-Way Log-Prob (`0.55 Joint-SupCon + 0.35 TF-IDF + 0.10 Style`)** | 0.4474 | 0.9145 | 0.5814 | 0.9362 | +0.12 pp model AUROC & +0.14 pp lab AUROC over 2-way while holding `0.4474` bal_acc |
+| **Aggressive Sib-SupCon (`w_s=4, w_sm=8, m=0.50`) — L5 / L23** | 0.4254 / 0.4167 | 0.9085 / 0.9057 | 0.6059 / 0.6206 | 0.9296 / 0.9184 | Margin cut `sib_mir_cos` from `0.921 -> 0.795` (L5) & `0.821` (L23, `sib_gap=-0.009`); **L5 vs L23 disagreement = 50.3%** |
+| **Early Concat `L5 + L23` (8,192-D, Aggressive Sib-SupCon)** | 0.4313 | 0.9108 | 0.6094 | 0.9277 | High-dim concat adds only +0.59 pp over L5 alone |
+| **Late Fusion `0.60 L5 + 0.40 L23` (Log-Prob)** | **0.4518** | 0.9207 | 0.6200 | 0.9363 | **New all-time high `bal_acc` (`0.4518`) — beats Early Concat by +2.05 pp with zero extra params** |
+| **Late Fusion `0.45 L5 + 0.25 L23 + 0.20 TF-IDF + 0.10 Style`** | **0.4518** | **0.9221** | 0.5814 | 0.9390 | Ties all-time high `bal_acc` (`0.4518`) & model AUROC (`0.9221`, **+12.3 pp over TF-IDF**) |
+| **Naive Word TF-IDF (`1–2g`, LogReg)** | 0.2617 | 0.8218 | 0.4274 | 0.8505 | Matched `2,015/684` lexical baseline; Char TF-IDF beats it by +6.72 pp |
+| **Late Fusion of 2 Basic Linear Probes (`0.6 L5 + 0.4 L23`)** | 0.4357 | 0.9011 | 0.6173 | 0.9160 | Zero neural heads / zero Pool — beats L5 Linear alone (`0.3977`) by +3.80 pp |
+| **Late Fusion Linear (`0.45 L5 + 0.30 L23 + 0.25 Char-TFIDF`)** | 0.4444 | 0.9043 | 0.6121 | 0.9201 | Pure linear/TF-IDF ensemble (+18.27 pp over Naive Word TF-IDF) |
+| **Truncated `L0..6` QLoRA (`r=8`, GradCache `mb=6`, `MAX_LEN=256`, 3 ep)** | 0.3041 | 0.8773 | 0.4568 | 0.8977 | 1.28M trainable params (`437.6s`, 9.93 GB VRAM); still climbing steeply (`0.164->0.250->0.304`), `mir_gap=+0.188`, `sib_gap=-0.016`; +TF-IDF blend `0.3377 / 0.8886` |
 
 - **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
