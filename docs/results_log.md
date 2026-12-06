@@ -169,6 +169,14 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
 | **Final-Stage PLS-DA (`72-D -> 16-D`) + LogReg** | 0.4678 | 0.9255 | 0.6419 | 0.9421 | Compressing 72 OOF log-probs to 16 PLS dims trails direct calibrated fusion |
 | **Final-Stage Meta-LogReg (`72-D` OOF log-probs)** | 0.4737 | 0.9303 | 0.6296 | 0.9454 | Strong AUROC (`0.9303` / `0.9454`), slightly noisier argmax |
 | **Learned Input-Conditioned Router (OOF-fit, 12 meta-dims)** | 0.4883 | 0.9253 | 0.6616 | 0.9357 | Shifts weight on long passages (`L5: 0.099->0.195`, `L23: 0.181->0.229`, `TF-IDF: 0.604->0.477`) |
-| **Learned Temp-Calibrated Static Blend (OOF-fit, 8 params)** | **0.4898** | **0.9339** | **0.6807** | **0.9468** | **New all-time high across ALL 4 metrics (+22.8 pp over Word TF-IDF, +16.1 pp over Char TF-IDF)**; learned `w=[0.168, 0.255, 0.427, 0.149]`, `T=[0.696, 0.728, 0.483, 0.606]` |
+| **Learned Temp-Calibrated Static Blend (OOF-fit, 8 params)** | **0.4898** | **0.9339** | **0.6807** | **0.9468** | **Best 4-expert frozen model (+22.8 pp over Word TF-IDF, +16.1 pp over Char TF-IDF)**; learned `w=[0.168, 0.255, 0.427, 0.149]`, `T=[0.696, 0.728, 0.483, 0.606]` |
+| **Truncated `L0..6` QLoRA (`4 ep`, `MAX_LEN=256`, `mb=4`, `8.81 GB`) — Direct Head / `-> Shrinkage LDA`** | 0.3216 / 0.3787 | 0.8834 / 0.8967 | 0.4895 / 0.5987 | 0.9019 / 0.9212 | Shrinkage LDA on LoRA-adapted `L5` boosted standalone LoRA by **+5.71 pp model / +10.92 pp lab** |
+| **5-Expert Blend (`0.80 Champion + 0.20 LoRA-Head`)** | **0.4942** | **0.9367** | 0.6732 | 0.9494 | **Final all-time high `bal_acc` (`0.4942`, +23.25 pp over Word TF-IDF) & 18-class AUROC (`0.9367`)** |
+| **5-Expert Blend (`0.85 Champion + 0.15 LoRA-LDA`)** | 0.4912 | **0.9367** | 0.6719 | **0.9500** | **Final all-time high 6-Lab AUROC (`0.9500`)** |
+
+- **PCA Explained Variance Ratios (Unseen Val `N=684`, see `docs/figures/06_pca_2d_raw_vs_supcon_lda.png` & `07_pca_3d_supcon_lab_vs_topic.png`):**
+  - **Raw Frozen Qwen `L5` (`4,096-D`):** `PC1=10.35%`, `PC2=5.86%`, `PC3=4.76%` (**2D EVR = `16.21%`**, **3D EVR = `20.96%`**) — top PCs cluster tightly by *prompt topic*, scrambling labs.
+  - **Sib-Mirror-SupCon `z` (`32-D`, topic removed):** `PC1=40.46%`, `PC2=25.56%`, `PC3=13.14%` (**2D EVR = `66.02%`**, **3D EVR = `79.16%`**) — prompts disperse uniformly across distinct lab manifolds.
+  - **Shrinkage LDA (`18-D`, Mahalanobis whitened):** `PC1=70.21%`, `PC2=18.09%`, `PC3=2.53%` (**2D EVR = `88.30%`**, **3D EVR = `90.83%`**) — sharp lab separation with complete topic dispersal.
 
 - **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
