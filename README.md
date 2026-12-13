@@ -30,13 +30,12 @@ All scalers, classifiers, and early-stopping schedules are fit strictly on `tr_1
 
 ```text
 ├── README.md
-├── name_that_llm.ipynb                         # Core runnable experimental notebook
+├── name_that_llm.ipynb                         # Final runnable report notebook
 └── docs/
-    ├── results_log.md                          # Full quantitative experiment log (Sections 1–12)
-    ├── ai_use_disclosure.md                    # Course-policy AI disclosure & contribution log
-    ├── README_TRANSCRIPTS_SUMMARY.md           # Summary index of sanitized research transcripts
-    ├── conversation_transcript*.md             # Sanitized conceptual/engineering dialogue logs
-    └── figures/                                # 17 final figures & architecture diagrams used in report
+    ├── ai_use_disclosure.md                    # Course-policy AI use disclosure
+    ├── results_log.md                          # Quantitative experiment log (Sections 1–12)
+    ├── figures/                                # 18 final report figures & architecture diagrams
+    └── transcripts/                            # Sanitized dialogue logs & summary index
 ```
 
 ## Reproducing in Google Colab
