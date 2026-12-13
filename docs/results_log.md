@@ -180,3 +180,132 @@ Accuracy climbs monotonically by **+12.6 percentage points** from the shortest t
   - **Shrinkage LDA (`18-D`, Mahalanobis whitened):** `PC1=70.21%`, `PC2=18.09%`, `PC3=2.53%` (**2D EVR = `88.30%`**, **3D EVR = `90.83%`**) — sharp lab separation with complete topic dispersal.
 
 - **Top 10 Stylometric Features (Full `N=2,015` Train ANOVA $F$-stat):** `em_dash_rate=70.9`, `word_len_mean=31.0`, `colon_rate=21.9`, `word_len_std=17.8`, `semicolon_rate=15.5`, `quote_rate=14.3`, `sent_len_mean=11.2`, `mattr_30=9.5`, `mattr_50=8.8`, `sent_len_std=8.6` (both `mattr_30` and `mattr_50` decisively outperformed raw `ttr`).
+
+---
+
+## 8. Full Community Open Pool Scaling (`182,226` Passages, Single Frozen `Qwen3-8B-Base`, Zero MoE Router)
+
+> **Setup:** Extracted all `182,226` deduplicated passages from `ntl_open_pool.parquet` through frozen `Qwen/Qwen3-8B-Base` (4-bit NF4, `MAX_LEN = 512`, `92/92` resumable shards in `.dev/run/features/qwen7b_cache/full_pool_L5_L23/`). Evaluated strictly on the identical `684`-passage unseen-prompt validation set (`va_idx`, real competition prompts only, zero leakage). No TF-IDF, no stylometrics, and no multi-expert router were used.
+
+| Experiment (Single Frozen `Qwen3-8B-Base`) | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Geometry / Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Pool45k (>=16/p)` Mirror-SupCon: L5 / L23 / `L5+L23` (0.6/0.4)** | 0.3947 / 0.4269 / 0.4459 | 0.9103 / 0.9191 / 0.9280 | 0.5761 / 0.6145 / 0.5888 | 0.9310 / 0.9324 / 0.9452 | L23 overtakes L5; L23 `sib_gap = +0.0538` (`mir_gap = +0.2991`) |
+| **`Full182k` Mirror-SupCon: L5 / L23 alone (`512-D` head)** | 0.4137 / 0.4883 | 0.9143 / 0.9269 | 0.5954 / 0.6309 | 0.9214 / 0.9340 | **Sibling Paradox cracked:** L23 `pos=0.801`, `sib_mir=0.705`, `mir=0.458` (**`sib_gap = +0.0962`**, `mir_gap = +0.3427`) |
+| **`Full182k` Mirror-SupCon: `L5+L23` (`0.6/0.4`)** | **0.4898** | **0.9343** | 0.6254 | 0.9401 | **Matches/beats old 4-Expert MoE (`0.4898 / 0.9339`) with zero TF-IDF, zero stylometrics, zero router** |
+| **`Pool45k (>=16/p)` Shrinkage LDA: L5 / L23 / `L5+L23`** | 0.4854 / 0.5351 / 0.5292 | 0.9275 / 0.9414 / 0.9451 | 0.6575 / 0.6838 / 0.6792 | 0.9348 / 0.9487 / 0.9530 | Closed-form Ledoit-Wolf LDA; L23 surges +4.97 pp past L5 once covariance whitening cancels discourse variance |
+| **`Pool100k (>=12/p)` Shrinkage LDA: L5 / L23 / `L5+L23`** | 0.5044 / 0.5629 / 0.5585 | 0.9331 / 0.9466 / 0.9511 | 0.6399 / 0.6890 / 0.6757 | 0.9417 / 0.9523 / 0.9573 | Single-layer `L23` hits `0.5629` bal acc (+7.31 pp over old 4-Expert MoE) |
+| **`Full182k` Shrinkage LDA: L5 / L23 alone** | 0.4912 / 0.5526 | 0.9359 / 0.9482 | 0.6178 / **0.6978** | 0.9472 / 0.9562 | Highest 6-Lab balanced accuracy (**`0.6978`**, `L23` alone) |
+| **`Full182k` Shrinkage LDA: `L5+L23` (`0.4/0.6`) — NEW CHAMPION** | **0.5716** | **0.9520** | 0.6748 | **0.9600** | **10.3× chance (`+8.18 pp` over 4-Expert MoE, `+24.27 pp` over Char TF-IDF, `+30.99 pp` over Word TF-IDF)** — single frozen backbone, zero neural head, zero router |
+
+### Key Scientific Discovery — Depth-vs-Data Inversion
+1. **Small-sample regime (`2k`–`7.9k` passages):** Early **Layer 5** beats deeper **Layer 23** (`0.3962` vs `0.3830` linear; `0.4459` vs `0.4371` LDA) because deeper discourse layers carry high-dimensional topic variance that overfits small covariance estimates.
+2. **Large-pool regime (`45k`–`182k` passages):** With tens of thousands of passages spanning diverse prompts, shrinkage covariance whitening ($\Sigma_W^{-1}$) cleanly cancels discourse/topic variance and **Layer 23 surges past Layer 5** (`0.5351` vs `0.4854` at 45k; `0.5629` vs `0.5044` at 100k; `0.5526` vs `0.4912` at 182k; `0.4883` vs `0.4137` in 182k SupCon).
+3. **Sibling Paradox Resolved:** At `7.9k` passages, intra-lab sibling mirrors sat closer than same-model cross-prompt positives (`sib_gap = -0.025`). Scaling Mirror-SupCon to `182k` flips `sib_gap` cleanly positive (**`+0.0962`** on L23) and matches the entire 4-expert MoE (`0.4898 / 0.9343`) using a single backbone, while closed-form Shrinkage LDA pushes single-backbone accuracy all the way to **`0.5716` bal acc / `0.9520` AUROC / `0.9600` Lab AUROC**.
+
+---
+
+## 9. Single-Model Full-Mirror QLoRA + Shrinkage LDA Ablation (`run_full_mirror_qlora.py`)
+
+> **Setup:** Single truncated `Qwen/Qwen3-8B-Base[:6]` backbone (4-bit NF4, LoRA `r=16, alpha=32` on `q/k/v/o_proj` = `2.56M` trainable params, `0.143%`, `MAX_LEN = 384`, peak `6.56 GB` VRAM, total runtime `25.3 min` on RTX 5070). Stage 1: 2 epochs of Mirror-SupCon over all `7,956` complete-mirror passages (`442 × 18`, saved to `.dev/run/qlora_fullmirror_s1/`). Stage 2: 5 epochs joint `CE + 0.25 * Sib-Mirror-SupCon` on `2,015` real passages. Stage 3: extract adapted `L5` hidden states and fit closed-form Shrinkage LDA. Evaluated on identical `N = 684` unseen validation prompts.
+
+| Experiment (`Qwen3-8B-Base[:6]` QLoRA, `r=16`, `384 tok`) | Val Bal Acc | Val OvR AUROC | Lab Bal Acc | Lab OvR AUROC | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Full-Mirror QLoRA — Direct Classification Head (Ep 5)** | 0.2792 | 0.8644 | 0.4564 | 0.8775 | Climbed cleanly (`0.149->0.208->0.252->0.266->0.279`), `mir_gap=+0.294`, `sib_gap=-0.013` |
+| **Full-Mirror QLoRA $\to$ Shrinkage LDA (Real-only `2,015`)** | 0.3655 | 0.8878 | 0.5533 | 0.9029 | **+8.63 pp** over Direct Head just from analytical topic whitening |
+| **Full-Mirror QLoRA $\to$ Shrinkage LDA (`7,956` Pool + Real)** | 0.4108 | 0.9002 | 0.6048 | 0.9136 | **+13.16 pp** over Direct Head; still trails frozen `L5` LDA (`0.4459`) on the exact same `7,956` pool |
+| **Single-Model Self-Blend (`0.5 Direct + 0.5 LoRA-Pool-LDA`)** | 0.4240 | 0.9092 | 0.5807 | 0.9205 | Best single-backbone QLoRA configuration (`0.9092` AUROC / `0.9205` lab AUROC) |
+| **Ref Blend: `0.75` Frozen 4-Expert + `0.25` Full-Mirror QLoRA-LDA** | **0.5073** | 0.9342 | **0.6899** | 0.9443 | **+1.75 pp** over Frozen 4-Expert (`0.4898`), confirming adapted weights carry orthogonal signal, though `182k` Frozen Shrinkage LDA (`0.5716 / 0.9520`) decisively wins without fine-tuning |
+
+### Takeaway — Why Frozen `Qwen3-8B-Base` + Large-Pool LDA Beats QLoRA Fine-Tuning
+- Applying Shrinkage LDA on top of QLoRA (`0.2792 -> 0.4108`) confirms that **within-class covariance whitening** drives the bulk of generalization on unseen prompts.
+- Fine-tuning `L0..5` weights on `7,956` passages (`0.4108`) slightly degrades standalone representation quality relative to keeping `Qwen3-8B-Base` completely frozen (`0.4459` `L5` on `7.9k`, `0.5716` `L5+L23` on `182k`)—mirroring our earlier finding that post-training/RLHF weakens stylistic separability relative to the pre-trained base model. Keeping the backbone frozen also lets us scale effortlessly to `182,226` passages for **+14.8 pp** higher accuracy than QLoRA self-blend (`0.5716` vs. `0.4240`).
+
+---
+
+## 10. Outer Generalization, Split Stability & Hyperparameter-Leakage Audit (`run_outer_5fold_audit.py`)
+
+> **Motivation:** Because Kaggle hides official `test.csv` labels behind leaderboard submissions, our `75/25` prompt-grouped holdout (`2,015` train / `684` val) served as our consistent local validation benchmark across iterations. To verify that `57.16% / 0.9520` is neither a lucky 25% split nor inflated by validation-selection reuse, we ran two leak-free outer audits across **all `N = 2,699` competition passages** (saved in `.dev/run/outer_5fold_audit.json`, with exact 4-decimal reproduction check on `va_684`: `0.5716` bal / `0.9520` AUROC / `0.6748` lab bal / `0.9600` lab AUROC / `0.8713` Top-3).
+
+### 10a. Zero-Kaggle-Fit `182k` Pool-Only Shrinkage LDA (`0` Competition Rows Trained)
+Fitting closed-form Ledoit–Wolf Shrinkage LDA strictly on the external `182,226` pool alone (**zero** Kaggle rows used in scaling, LDA, or logistic recalibration) and scoring `va_684` (watched during development) vs. `tr_2015` (**75% of competition prompts never evaluated during development**):
+
+| Evaluation Slice (`0` Kaggle Train Rows) | Bal Acc | Macro OvR AUROC | Top-3 Recall | 6-Lab Bal Acc | 6-Lab OvR AUROC |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`va_684` (watched during dev)** | `0.5439` | `0.9494` | `0.8611` | `0.6928` | `0.9551` |
+| **`tr_2015` (never evaluated during dev)** | **`0.5497`** | **`0.9497`** | **`0.8715`** | **`0.7265`** | `0.9539` |
+| **All `2,699` Competition Passages** | **`0.5483`** | **`0.9496`** | **`0.8688`** | **`0.7180`** | `0.9542` |
+
+- **Finding:** `va_684` was slightly *harder* than the remaining `2,015` competition passages (`54.39%` vs. `54.97%` bal acc; `69.28%` vs. `72.65%` 6-lab bal acc), ruling out lucky-split bias.
+
+### 10b. Full 5-Fold Outer Prompt-Grouped CV (`GroupKFold`, All `N = 2,699`, Zero Prompt Overlap)
+
+| Model (Identical 5 Prompt-Grouped Folds) | Original `75/25` (`N=684`) | **5-Fold Bal Acc (`Mean ± SD`)** | **5-Fold AUROC (`Mean ± SD`)** | **5-Fold Lab AUROC** | **5-Fold Top-3 (`Mean ± SD`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **M1: Char TF-IDF (`1–5g`, 200k)** | `0.3289` (`0.8575`) | `0.3297 ± 0.0239` | `0.8617 ± 0.0061` | `0.8847` | `0.6576 ± 0.0196` |
+| **M2: Frozen Qwen Linear (`L5+L23`, `0.6/0.4`)** | `0.4357` (`0.9011`) | `0.4478 ± 0.0140` | `0.9067 ± 0.0100` | `0.9228` | `0.7447 ± 0.0107` |
+| **M4: Champion `182k` Shrinkage LDA (`L5+L23`, `0.4/0.6`)** | **`0.5716`** (`0.9520`) | **`0.5731 ± 0.0178`** | **`0.9531 ± 0.0052`** | **`0.9590`** | **`0.8729 ± 0.0209`** |
+
+- **Per-fold Champion (`M4`) consistency:** Fold 1 `57.6%`, Fold 2 `59.1%`, Fold 3 `55.4%`, Fold 4 `55.6%`, Fold 5 `58.9%` (`AUROC 0.944–0.957`, `Top-3 84.3%–89.8%`; pooled `N = 2,699` 6-Lab balanced accuracy = **`70.45%`**).
+- **Depth Inversion confirmed across all `2,699` rows:** Pooled `L23` (`53.68%` / `0.9457` AUROC / `69.11%` lab) beats `L5` (`51.86%` / `0.9395` AUROC / `66.30%` lab), and blending adds `+3.63 pp`.
+
+### 10c. Exact Ledoit–Wolf Shrinkage $\alpha$ Collapse & Blend-Weight Sensitivity
+- **Empirical Ledoit–Wolf $\alpha$ (mean across 18 classes):**
+  - `L5` (`14%` depth): `2k` real `0.4033` $\to$ `182k` pool **`0.0093`** (**43× drop**).
+  - `L23` (`64%` depth): `2k` real `0.4876` $\to$ `182k` pool **`0.0138`** (**35× drop** — confirming `L23` required heavier shrinkage at `2k`, explaining why deep discourse features remained muffled until `182k` unlocked Mahalanobis whitening).
+- **Blend-weight sensitivity on 5-fold pooled OOF (`N = 2,699`):**
+  - Naive equal `0.50 / 0.50` (zero weight tuning): **`56.71%`** bal acc | **`0.9522`** AUROC | `70.07%` lab bal | `0.9586` lab AUROC.
+  - `0.40 / 0.60`: **`57.31%`** bal acc | **`0.9523`** AUROC | `70.45%` lab bal | `0.9583` lab AUROC.
+  - `0.30 / 0.70`: `56.68%` bal acc | `0.9517` AUROC | `70.11%` lab bal | `0.9574` lab AUROC.
+  - Pre-inversion `0.60 / 0.40`: `55.83%` bal acc | `0.9513` AUROC.
+  - **Hyperparameter-leakage takeaway:** All fitted scalers, analytical Ledoit–Wolf $\alpha$, and fold-specific logistic recalibration heads are strictly leak-free inside each fold. Indirect architectural choices informed by `va_684` (picking `L5+L23` and `0.40/0.60`) exhibit minimal sensitivity (`0.60 pp` bal / `0.0001` AUROC vs. untuned `0.50/0.50`), and zero-Kaggle-fit Pool-only LDA alone already hits `54.97% / 0.9497` on the `2,015` untouched evaluation passages.
+
+---
+
+## 11. Strictly Leak-Free 55 / 25 / 20 (`Train / Val / Untouched Held-Out Test`) Reevaluation (`run_split55_25_20_eval.py`)
+
+> **Methodological Note:** To establish a genuinely untouched held-out test set while holding development validation (`va_684`) unchanged, we surgically carved `20.7%` of the corpus (`558` passages = `31` unseen prompts × `18` models) strictly from `tr_orig` (`2,015`) via prompt-grouped splitting (`GroupShuffleSplit`, `random_state=42`) and refit every core model, scaler, OOF router, and early-stopping schedule strictly on the remaining `1,457` training passages (`54.0%`, `81` prompts) plus external pool (`182,226` rows; `0` prompt overlaps across `tr/va/te` and `0` exact or normalized text overlaps with the pool).
+
+All metrics below are reported as **`Val (n=684)` / `Untouched Test (n=558)`** to 4 decimal places (verified against `.dev/run/split55_25_20_summary.json`, runtime `232.24s`).
+
+| Refit Model (`tr_1457` + Pool Only) | Bal Acc (`Val / Test`) | Macro AUROC (`Val / Test`) | Lab Bal Acc (`Val / Test`) | Lab AUROC (`Val / Test`) | Top-3 (`Val / Test`) | Top-5 (`Val / Test`) | True Lab Block (`Val / Test`) | Cross-Lab Miss (`Val / Test`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`word_tfidf`** (Word `1–2g`, 100k, LogReg) | `0.2442` / `0.2455` | `0.8027` / `0.7889` | `0.4254` / `0.4118` | `0.8308` / `0.8222` | `0.5322` / `0.4857` | `0.6871` / `0.6541` | `0.6082` / `0.5627` | `0.3918` / `0.4373` |
+| **`style21`** (21-D Stylometrics, LogReg) | `0.2325` / `0.2294` | `0.7740` / `0.7957` | `0.3713` / `0.3954` | `0.8008` / `0.8132` | `0.4810` / `0.5394` | `0.6535` / `0.7097` | `0.5424` / `0.5591` | `0.4576` / `0.4409` |
+| **`m1_char_tfidf`** (M1: Char `1–5g`, 200k, LogReg) | `0.2865` / `0.2903` | `0.8411` / `0.8397` | `0.4493` / `0.4578` | `0.8695` / `0.8692` | `0.5980` / `0.6004` | `0.7602` / `0.7742` | `0.6681` / `0.6487` | `0.3319` / `0.3513` |
+| **`m2_qwen_linear`** (M2: Frozen Qwen `L5+L23`, `0.60/0.40`) | `0.3991` / `0.3763` | `0.8903` / `0.8865` | `0.6018` / `0.5608` | `0.9110` / `0.9008` | `0.7149` / `0.7115` | `0.8480` / `0.8602` | `0.7208` / `0.6774` | `0.2792` / `0.3226` |
+| **`m3_supcon_7k`** (M3: Leak-Free `7.9k` SupCon `0.60/0.40`) | `0.4108` / `0.3674` | `0.9047` / `0.9089` | `0.5996` / `0.5734` | `0.9262` / `0.9289` | `0.7383` / `0.7401` | `0.8816` / `0.9014` | `0.7558` / `0.7330` | `0.2442` / `0.2670` |
+| **`lda_7k`** (`lda_7k_blend_60_40`, `7.9k` LDA `0.60/0.40`) | `0.4795` / `0.4695` | `0.9260` / `0.9201` | `0.6860` / `0.6742` | `0.9390` / `0.9365` | `0.8099` / `0.7993` | `0.9254` / `0.8978` | `0.7763` / `0.7652` | `0.2237` / `0.2348` |
+| **`m3b_moe_7k`** (M3b: `7.9k` 4-Expert 8-Param OOF MoE) | `0.4839` / `0.4803` | `0.9322` / `0.9287` | `0.6855` / **`0.6812`** | `0.9442` / `0.9430` | `0.8275` / `0.8082` | `0.9415` / `0.9194` | `0.7865` / `0.7742` | `0.2135` / `0.2258` |
+| **`m4_lda_182k_l5`** (`182k` Shrinkage LDA — `L5` alone) | `0.4693` / `0.4982` | `0.9336` / `0.9379` | `0.6132` / `0.6677` | `0.9442` / `0.9462` | `0.8231` / `0.8100` | `0.9371` / `0.9373` | `0.7822` / `0.7814` | `0.2178` / `0.2186` |
+| **`m4_lda_182k_l23`** (`182k` Shrinkage LDA — `L23` alone) | `0.5322` / `0.5251` | `0.9469` / `0.9405` | **`0.6939`** / `0.6664` | `0.9555` / `0.9443` | `0.8582` / `0.8315` | `0.9561` / `0.9355` | `0.8099` / `0.8082` | `0.1901` / `0.1918` |
+| **`m4_lda_182k_champ_40_60`** (M4 Champion `0.40/0.60`) | **`0.5526`** / `0.5394` | **`0.9503`** / `0.9485` | `0.6673` / `0.6763` | **`0.9586`** / `0.9545` | `0.8567` / **`0.8548`** | **`0.9591`** / `0.9444` | **`0.8143`** / `0.8100` | **`0.1857`** / `0.1900` |
+| **`m4_lda_182k_50_50`** (M4 Untuned Equal `0.50/0.50`) | `0.5512` / **`0.5502`** | `0.9492` / **`0.9487`** | `0.6515` / `0.6742` | `0.9577` / **`0.9555`** | **`0.8596`** / `0.8530` | **`0.9591`** / **`0.9480`** | `0.8099` / **`0.8118`** | `0.1901` / **`0.1882`** |
+
+### Key Takeaways from the Untouched `55 / 25 / 20` Reevaluation
+- **SupCon Early-Stopping Leakage Fix (`train_two_stage_head_leakfree`):** Earlier `75/25` SupCon runs selected Stage 2b checkpoint epochs directly on `va_684`. In `train_two_stage_head_leakfree`, `StandardScaler` is fit strictly on `[X_pool_7k, X_tr55]`, Stage 1 selects its checkpoint by transfer SupCon loss on real `tr_1457` (`L5` ep `15`, `tr_loss = 4.9231`; `L23` ep `8`, `tr_loss = 4.9501`), and Stage 2b selects its stopping epoch (`1..25`) via inner 5-fold prompt-grouped `GroupKFold` strictly inside `tr_1457` (`L5` ep `22`, inner OOF bal `0.3615`; `L23` ep `15`, inner OOF bal `0.3712`) before refitting on 100% of `tr_1457`. Removing validation-epoch peeking (alongside `28%` fewer real training rows) lowers `m3_supcon_7k` argmax (`0.4108` val / `0.3674` test) while preserving strong probability ranking (`0.9047 -> 0.9089` AUROC; `0.9262 -> 0.9289` Lab AUROC; `0.7383 -> 0.7401` Top-3) and cross-lab mirror separation (`L5` test `mir_gap = +0.2171`, `L23` test `mir_gap = +0.2406`, while `sib_gap` stays `-0.0322` / `-0.0316` at `7.9k`).
+- **Tight Val-to-Test Agreement & Untuned `0.50/0.50` Robustness:** Champion `M4` (`0.40/0.60`) transfers cleanly from `va_684` to untouched `te_558` across every metric: Macro OvR AUROC `0.9503 -> 0.9485`, Top-3 Recall `85.7%` (`0.8567`) `-> 85.5%` (`0.8548`), True Lab Block `81.43% -> 81.00%` (Cross-Lab Miss `18.57% -> 19.00%`), and Balanced Accuracy `55.3%` (`0.5526`) `-> 53.9%` (`0.5394`). Crucially, the untuned equal `0.50/0.50` blend achieves **`55.02%` Bal Acc (`0.5502`) and `0.9487` Macro OvR AUROC (`0.9555` Lab AUROC, `85.30%` Top-3, `81.18%` True Lab Block)** on untouched `te_558`—confirming zero hyperparameter-leakage inflation.
+- **Depth Inversion, Shrinkage Collapse & OOF MoE Confirmed on Untouched Test:** On `te_558`, `182k` `L23` (`0.5251 / 0.9405`) again outperforms `L5` (`0.4982 / 0.9379`), backed by Ledoit–Wolf $\alpha$ dropping from `0.1313 / 0.1832` (`7.9k`) to `0.0092 / 0.0136` (`182k`). The strictly `tr_1457`-fit 4-expert OOF MoE (`m3b_moe_7k`, inner OOF `0.4651 / 0.9330`, `w = [0.2081, 0.2914, 0.3148, 0.1857]`, `T = [0.7570, 0.7380, 0.4285, 0.9334]`) generalizes tightly (`0.4839 -> 0.4803` bal; `0.9322 -> 0.9287` AUROC), while single-backbone `182k` Shrinkage LDA still wins decisively by `+5.91` to `+6.99 pp` bal acc and `+0.0198` to `+0.0200` AUROC.
+
+---
+
+## 12. Full-`182k` Lightweight 3-Layer LoRA + `182k` Shrinkage LDA & Mirror-SupCon (`run_full182k_lora3_lda_supcon.py`)
+
+> **Motivation:** Earlier `7.9k` QLoRA (`L0..5`, `r=16`, `lr=2e-4`) overfit the small pool and degraded downstream Shrinkage LDA (`0.4108` vs. `0.4459` frozen `L5`). For completeness on the full `182,226`-passage open pool, we tested whether lightweight LoRA (`r=8`, `alpha=16`, `dropout=0.05` on `q_proj, v_proj` across only the **first 3 transformer blocks `L1..L3`** of `Qwen/Qwen3-8B-Base[:3]` — **`319,488` trainable params = `0.0266%`**, native `bfloat16`, `4.00 GB` peak VRAM) improves downstream `182k` Shrinkage LDA and `182k` Mirror-SupCon when trained cleanly on all `182k` pool passages (`1` epoch, `ml=256`, joint label-smoothed CE + `0.50 ×` 512-queue Sibling-Weighted Mirror-SupCon) + `3` real calibration epochs early-stopped strictly inside `tr_1457` (zero leakage to `va_684` or `te_558`), followed by `merge_and_unload()` feature extraction (`ml=384`, `46.45 min` total wall-clock).
+
+All metrics below are reported as **`Val (n=684)` / `Untouched Test (n=558)`** to 4 decimal places (verified against `.dev/run/lora3_full182k_55_25_20.json` and `.dev/run/lora3_full182k_55_25_20_preds.npz`).
+
+| Model (`tr_1457` + Full `182k` Pool, `Qwen3-8B-Base[:3]` `r=8` LoRA) | Bal Acc (`Val / Test`) | Macro AUROC (`Val / Test`) | Lab Bal Acc (`Val / Test`) | Lab AUROC (`Val / Test`) | Top-3 (`Val / Test`) | Top-5 (`Val / Test`) | True Lab Block (`Val / Test`) | Cross-Lab Miss (`Val / Test`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`froz_l3_real_lda`** (Frozen `L3` Real-only LDA, `1.5k`) | `0.3699` / `0.3244` | `0.8611` / `0.8563` | `0.6086` / `0.5616` | `0.8927` / `0.8761` | `0.6944` / `0.6756` | `0.8304` / `0.8100` | `0.6974` / `0.6559` | `0.3026` / `0.3441` |
+| **`lora_l3_head`** (`3L` LoRA `L3` Direct Neural Head) | `0.4693` / `0.4928` | `0.9299` / `0.9317` | `0.6397` / `0.6640` | `0.9401` / `0.9451` | `0.7982` / `0.8011` | `0.9152` / `0.9247` | `0.7427` / `0.7545` | `0.2573` / `0.2455` |
+| **`lora_l3_lda182k`** (`3L` LoRA `L3` alone $\to$ `182k` LDA, $\alpha=0.0138$) | `0.4854` / `0.5072` | `0.9302` / `0.9378` | `0.6410` / `0.6653` | `0.9390` / `0.9457` | `0.8099` / `0.8208` | `0.9181` / `0.9391` | `0.7719` / `0.7814` | `0.2281` / `0.2186` |
+| **`lora_l3_froz_l23_lda40`** (`0.40` LoRA-`L3` + `0.60` Frozen-`L23`, `182k` LDA) | **`0.5804`** / `0.5502` | **`0.9508`** / **`0.9518`** | **`0.6897`** / `0.6887` | **`0.9584`** / `0.9562` | **`0.8728`** / `0.8602` | **`0.9532`** / **`0.9516`** | **`0.8289`** / **`0.8172`** | **`0.1711`** / **`0.1828`** |
+| **`lora_l3_froz_l23_lda50`** (`0.50` LoRA-`L3` + `0.50` Frozen-`L23`, `182k` LDA) | `0.5643` / **`0.5573`** | `0.9492` / `0.9512` | `0.6743` / **`0.7008`** | `0.9570` / **`0.9567`** | `0.8699` / **`0.8656`** | **`0.9532`** / `0.9444` | `0.8173` / **`0.8172`** | `0.1827` / **`0.1828`** |
+| **`lora_l3_supcon182k`** (`3L` LoRA `L3` alone $\to$ `182k` Baseline SupCon) | `0.4020` / `0.4516` | `0.9142` / `0.9187` | `0.5794` / `0.5917` | `0.9238` / `0.9336` | `0.7558` / `0.7814` | `0.8991` / `0.9122` | `0.7442` / `0.7634` | `0.2558` / `0.2366` |
+| **`lora_l3_froz_l23_sup`** (`0.60` LoRA-`L3` + `0.40` Frozen-`L23`, `182k` SupCon) | `0.4664` / `0.4946` | `0.9315` / `0.9399` | `0.6151` / `0.6250` | `0.9381` / `0.9506` | `0.8085` / `0.8244` | `0.9284` / `0.9283` | `0.7807` / `0.7724` | `0.2193` / `0.2276` |
+| **`lora_l3_supcon32x`** (`3L` LoRA `L3` alone $\to$ `182k` Joint `32×` SupCon) | `0.4971` / `0.5054` | `0.9297` / `0.9397` | `0.6750` / `0.6793` | `0.9338` / `0.9447` | `0.8012` / `0.8208` | `0.9137` / `0.9283` | `0.7792` / `0.7796` | `0.2208` / `0.2204` |
+
+### Key Takeaways from Full-`182k` 3-Layer LoRA
+- **Data Scale Flips LoRA From Overfitting (`7.9k`) to Genuine Lift (`182k`):** Whereas `7.9k` QLoRA degraded `L5` LDA, adapting just `319,488` parameters (`0.0266%`) across blocks `L1..L3` on all `182,226` pool passages pushes standalone `L3` `182k` LDA to **`50.72%`** untouched test bal acc (`0.9378` AUROC)—surpassing deeper frozen `L5` (`49.82%`) with **40% fewer transformer blocks**.
+- **Consistent Lift Across Both Final Paradigms:** Replacing frozen `L5` with `3L` LoRA-`L3` lifts `182k` Shrinkage LDA (`0.40/0.60`) from `55.26% / 53.94%` (`0.9485` test AUROC) to **`58.04% / 55.02%` (`0.9518` test AUROC)**—and `50/50` from `55.02%` to **`55.73%` (`86.56%` Top-3, `70.08%` 6-Lab Bal Acc)**—while lifting `182k` Baseline Mirror-SupCon from `45.03% / 47.31%` (`0.9328` AUROC) to **`46.64% / 49.46%` (`0.9399` test AUROC, `te_sib_gap = +0.1076`)**.
+- **Single-Layer `32×` Joint SupCon Matches `182k` LDA on `L3`:** With aggressive `32×` intra-lab sibling weighting on LoRA-`L3` alone, `lora_l3_supcon32x` reaches **`50.54%` bal acc (`0.9397` test AUROC)**—essentially tying `lora_l3_lda182k` (`50.72% / 0.9378`). Still, closed-form `182k` Shrinkage LDA (`L3` LoRA + frozen `L23`) stays `+4.5` to `+5.2 pp` ahead overall because deep `L23` discourse structure remains complementary and analytically whitened in zero SGD epochs.

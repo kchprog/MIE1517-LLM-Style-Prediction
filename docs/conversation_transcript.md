@@ -223,7 +223,7 @@ The outline is up. I'm filling in the idea notes now.
 
 How do I add this directory 
 
-C:\Users\Kevin Chen (Local)\Documents\GitHub\MIE1517 LLM Style Regression
+[LOCAL_REPO_PATH]
 
 ---
 
@@ -250,14 +250,14 @@ You can edit it directly or leave comments.
 
 1. Try typing this as a message here. The block message suggested it, but it may only work in the terminal version of Claude Code:
    ```
-   /add-dir C:\Users\Kevin Chen (Local)\Documents\GitHub\MIE1517 LLM Style Regression
+   /add-dir [LOCAL_REPO_PATH]
    ```
 2. Or add it to `~/.claude/settings.json` yourself:
    ```json
    {
      "permissions": {
        "additionalDirectories": [
-         "C:\\Users\\Kevin Chen (Local)\\Documents\\GitHub\\MIE1517 LLM Style Regression"
+         "[LOCAL_REPO_PATH]"
        ]
      }
    }
@@ -269,7 +269,7 @@ Once it's granted, I can move the session there and put the starter notebook in 
 
 ### You  ·  2026-11-04 06:41 UTC
 
-@"C:\Users\Kevin Chen (Local)\Documents\GitHub\MIE1517 LLM Style Regression/"
+@"[LOCAL_REPO_PATH]/"
 
 ---
 
@@ -327,7 +327,7 @@ The scaffold is built, and the notebook runs from start to finish. It isn't in y
 
 **To let me copy it into the repo,** add this to `~/.claude/settings.json`:
 ```json
-{ "permissions": { "additionalDirectories": ["C:\\Users\\Kevin Chen (Local)\\Documents\\GitHub\\MIE1517 LLM Style Regression"] } }
+{ "permissions": { "additionalDirectories": ["[LOCAL_REPO_PATH]"] } }
 ```
 
 If you want to keep this work, I can move this session to a folder you choose.
@@ -396,7 +396,7 @@ I've opened the scaffold folder in File Explorer, so you can copy its contents s
 
 **settings.json** is outside this session's folders, so the app can't open it for me. Its path is:
 ```
-C:\Users\Kevin Chen (Local)\.claude\settings.json
+[USER_HOME]/.claude/settings.json
 ```
 This opens it in Notepad (the file is created if it doesn't exist yet):
 ```bash
@@ -407,7 +407,7 @@ Add this entry, merging it into any `"permissions"` block that's already there:
 {
   "permissions": {
     "additionalDirectories": [
-      "C:\\Users\\Kevin Chen (Local)\\Documents\\GitHub\\MIE1517 LLM Style Regression"
+      "[LOCAL_REPO_PATH]"
     ]
   }
 }
@@ -415,7 +415,7 @@ Add this entry, merging it into any `"permissions"` block that's already there:
 
 **Your repo folder:**
 ```
-C:\Users\Kevin Chen (Local)\Documents\GitHub\MIE1517 LLM Style Regression
+[LOCAL_REPO_PATH]
 ```
 
 You can copy everything inside [scaffold/](scaffold/) into the repo root yourself (`src/`, `notebooks/`, `requirements.txt` and `.gitignore`; `.gitignore` is hidden by default in File Explorer). Or save `settings.json` and tell me, and I'll copy them in and commit on a new branch.
@@ -446,7 +446,7 @@ Commit through my github instead of yours
 
 ### Claude  ·  2026-11-05 21:03 UTC
 
-Commits will go under your git identity (Kevin Chen), with no Claude co-author line.
+Commits will go under your git identity ([Author]), with no Claude co-author line.
 
 Another message from you closed the branch question, so I'll stop here and read it before touching the repo.
 
