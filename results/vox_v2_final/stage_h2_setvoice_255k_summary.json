@@ -1,0 +1,26 @@
+{
+  "n_pool_rows": 255025,
+  "n_pool_groups": 44054,
+  "n_dense_groups": 6873,
+  "models": {
+    "ind_mlp": {
+      "tr55_oos_ind_ba_pct": 49.54,
+      "va25_oos_ind_ba_pct": 50.29,
+      "va25_oos_pass1_dp_ba_pct": 69.74,
+      "elapsed_sec": 793.14
+    },
+    "ctx_mlp": {
+      "tr55_oos_ind_ba_pct": 61.68,
+      "va25_oos_ind_ba_pct": 64.04,
+      "va25_oos_pass1_dp_ba_pct": 72.51,
+      "elapsed_sec": 864.68
+    },
+    "set_attn": {
+      "tr55_oos_ind_ba_pct": 69.44,
+      "va25_oos_ind_ba_pct": 73.25,
+      "va25_oos_pass1_dp_ba_pct": 73.83,
+      "elapsed_sec": 1019.3
+    }
+  },
+  "elapsed_sec": 2682.36
+}

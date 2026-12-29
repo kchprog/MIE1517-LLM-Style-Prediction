@@ -1,0 +1,98 @@
+{
+  "backbone": "Qwen/Qwen3-4B-Base",
+  "human_vs_llm": {
+    "Compact2L_NoGuard_MoE": {
+      "oof_auroc": 0.9999,
+      "hc3": {
+        "auroc": 0.9999943310657596,
+        "bal_acc": 0.9964285714285714,
+        "tpr_at_1pct_fpr": 1.0
+      },
+      "zero_shot_18_frontier": {
+        "auroc": 0.8725849121010413,
+        "bal_acc": 0.530478750640041,
+        "tpr_at_1pct_fpr": 0.26881720430107525,
+        "pure_ood_auroc": 0.7940305512886159
+      }
+    },
+    "Compact2L_FixedGuard_Static": {
+      "oof_auroc": 0.9998,
+      "hc3": {
+        "auroc": 1.0,
+        "bal_acc": 0.9976190476190476,
+        "tpr_at_1pct_fpr": 1.0
+      },
+      "zero_shot_18_frontier": {
+        "auroc": 0.9349163679808841,
+        "bal_acc": 0.6042498719918075,
+        "tpr_at_1pct_fpr": 0.36379928315412186,
+        "pure_ood_auroc": 0.7940305512886159
+      }
+    },
+    "Compact2L_FixedGuard_MoE": {
+      "oof_auroc": 0.9998,
+      "hc3": {
+        "auroc": 1.0,
+        "bal_acc": 0.9976190476190476,
+        "tpr_at_1pct_fpr": 1.0
+      },
+      "zero_shot_18_frontier": {
+        "auroc": 0.9349163679808841,
+        "bal_acc": 0.6042498719918075,
+        "tpr_at_1pct_fpr": 0.36379928315412186,
+        "pure_ood_auroc": 0.7940305512886159
+      }
+    },
+    "FullVOX_FixedGuard_MoE": {
+      "oof_auroc": 0.9998,
+      "hc3": {
+        "auroc": 1.0,
+        "bal_acc": 0.9988095238095238,
+        "tpr_at_1pct_fpr": 1.0
+      },
+      "zero_shot_18_frontier": {
+        "auroc": 0.8705453149001536,
+        "bal_acc": 0.514042498719918,
+        "tpr_at_1pct_fpr": 0.15053763440860216,
+        "pure_ood_auroc": 0.7787079706434544
+      }
+    },
+    "lodo_5domain_compact2L": {
+      "finance": {
+        "auroc": 0.9998090277777778,
+        "bal_acc": 0.9895833333333333,
+        "tpr_at_1pct_fpr": 0.9958333333333333,
+        "n": 480
+      },
+      "medicine": {
+        "auroc": 0.9994965277777778,
+        "bal_acc": 0.9958333333333333,
+        "tpr_at_1pct_fpr": 0.9958333333333333,
+        "n": 480
+      },
+      "open_qa": {
+        "auroc": 0.984826388888889,
+        "bal_acc": 0.9354166666666667,
+        "tpr_at_1pct_fpr": 0.9125,
+        "n": 480
+      },
+      "reddit_eli5": {
+        "auroc": 1.0,
+        "bal_acc": 0.99375,
+        "tpr_at_1pct_fpr": 1.0,
+        "n": 480
+      },
+      "wiki_csai": {
+        "auroc": 0.9999652777777777,
+        "bal_acc": 0.9791666666666667,
+        "tpr_at_1pct_fpr": 1.0,
+        "n": 480
+      }
+    }
+  },
+  "compact_footprint_audit": {
+    "compact2L_ckpt_mb": 122.88,
+    "compact2L_head_ms_per_passage": 0.714
+  },
+  "elapsed_min": 8.75
+}

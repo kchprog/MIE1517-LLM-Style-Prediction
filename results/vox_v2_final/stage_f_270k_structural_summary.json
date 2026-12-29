@@ -1,0 +1,17 @@
+{
+  "n_pool_texts": 270528,
+  "n_pool_mirrored": 255025,
+  "n_events_poisson": 64,
+  "n_markov_states": 58,
+  "n_char_hash_dim": 32768,
+  "standalone_va25_ind_ba_pct": 33.04,
+  "va25_hard_pair_36ridge_swap_acc_pct": {
+    "claude-fable-5 <-> glm-5.3": 50.0,
+    "claude-fable-5 <-> glm-5.3-flash": 57.89,
+    "glm-5.3 <-> glm-5.3-flash": 60.53,
+    "claude-fable-5 <-> kimi-k3": 76.32,
+    "gemini-3.7-flash <-> gemini-3.8-flash": 60.53,
+    "gpt-5.6-luna <-> gpt-5.6-sol": 78.95
+  },
+  "elapsed_sec": 1532.41
+}

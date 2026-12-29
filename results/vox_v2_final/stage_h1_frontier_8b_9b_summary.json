@@ -1,0 +1,44 @@
+{
+  "gpu": "Tesla T4",
+  "n_pool_rows": 22203,
+  "n_pool_prompts": 1280,
+  "backbones": {
+    "qwen3_8b": {
+      "repo": "Qwen/Qwen3-8B-Base",
+      "layers": [
+        6,
+        15,
+        24
+      ],
+      "va25_woodbury_ind_ba_pct": 52.05,
+      "va25_within_ind_ba_pct": 25.88,
+      "va25_hard_pairs_pct": {
+        "9<->10": 52.63,
+        "0<->9": 63.16,
+        "0<->10": 57.89,
+        "0<->16": 89.47,
+        "7<->8": 78.95,
+        "12<->13": 86.84
+      }
+    },
+    "gemma2_9b": {
+      "repo": "unsloth/gemma-2-9b",
+      "layers": [
+        6,
+        15,
+        24
+      ],
+      "va25_woodbury_ind_ba_pct": 52.49,
+      "va25_within_ind_ba_pct": 28.95,
+      "va25_hard_pairs_pct": {
+        "9<->10": 52.63,
+        "0<->9": 68.42,
+        "0<->10": 60.53,
+        "0<->16": 89.47,
+        "7<->8": 68.42,
+        "12<->13": 76.32
+      }
+    }
+  },
+  "elapsed_sec": 5271.21
+}

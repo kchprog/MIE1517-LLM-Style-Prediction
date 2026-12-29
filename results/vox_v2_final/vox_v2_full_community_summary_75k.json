@@ -1,0 +1,174 @@
+{
+  "backbone": "Qwen/Qwen3-4B-Base",
+  "gpu": "Tesla T4",
+  "n_pool_used": 75000,
+  "n_shards_used": 15,
+  "n_shards_total": 55,
+  "exp1_full_community": {
+    "Baseline_M4_L5L23_FULL_75000": {
+      "val": {
+        "bal_acc": 0.5233918128654971,
+        "auroc_ovr": 0.9429892455597196,
+        "lab_bal_acc": 0.6765350877192983,
+        "lab_auroc_ovr": 0.947760614940095,
+        "top3": 0.8654970760233918,
+        "top5": 0.945906432748538,
+        "true_lab_block": 0.7997076023391813,
+        "cross_lab_miss": 0.20029239766081874
+      },
+      "test": {
+        "bal_acc": 0.550179211469534,
+        "auroc_ovr": 0.9409792359538335,
+        "lab_bal_acc": 0.7255376344086021,
+        "lab_auroc_ovr": 0.9460116502776569,
+        "top3": 0.8387096774193549,
+        "top5": 0.9229390681003584,
+        "true_lab_block": 0.7974910394265233,
+        "cross_lab_miss": 0.20250896057347667
+      }
+    },
+    "VOX_V2.3_JointL5L23_MAP_FULL_75000": {
+      "val": {
+        "bal_acc": 0.5350877192982455,
+        "auroc_ovr": 0.9486629370122935,
+        "lab_bal_acc": 0.700219298245614,
+        "lab_auroc_ovr": 0.9551434677989031,
+        "top3": 0.868421052631579,
+        "top5": 0.956140350877193,
+        "true_lab_block": 0.814327485380117,
+        "cross_lab_miss": 0.185672514619883
+      },
+      "test": {
+        "bal_acc": 0.528673835125448,
+        "auroc_ovr": 0.9431080097665152,
+        "lab_bal_acc": 0.7204301075268816,
+        "lab_auroc_ovr": 0.94739226095465,
+        "top3": 0.8351254480286738,
+        "top5": 0.9336917562724014,
+        "true_lab_block": 0.7956989247311828,
+        "cross_lab_miss": 0.20430107526881724
+      }
+    }
+  },
+  "per_layer_oof_and_map": {
+    "L5": {
+      "oof_mahal": 0.4926,
+      "lam_m": 1.0,
+      "alpha_m": 0.15,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4679,
+      "lam_s": 4.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.5117,
+      "test_bal": 0.4946,
+      "sec": 127.1
+    },
+    "L5_attn": {
+      "oof_mahal": 0.463,
+      "lam_m": 2.0,
+      "alpha_m": 0.05,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4295,
+      "lam_s": 2.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.4561,
+      "test_bal": 0.4301,
+      "sec": 105.4
+    },
+    "L5_mlp": {
+      "oof_mahal": 0.4534,
+      "lam_m": 2.0,
+      "alpha_m": 0.15,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4377,
+      "lam_s": 1.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.4971,
+      "test_bal": 0.4731,
+      "sec": 108.0
+    },
+    "L13": {
+      "oof_mahal": 0.4905,
+      "lam_m": 2.0,
+      "alpha_m": 0.05,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4707,
+      "lam_s": 4.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.4708,
+      "test_bal": 0.4677,
+      "sec": 106.7
+    },
+    "L23": {
+      "oof_mahal": 0.5104,
+      "lam_m": 1.0,
+      "alpha_m": 0.15,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4947,
+      "lam_s": 1.0,
+      "alpha_s": 0.15,
+      "gamma_s": 0.0,
+      "val_bal": 0.5015,
+      "test_bal": 0.4982,
+      "sec": 124.1
+    },
+    "L23_attn": {
+      "oof_mahal": 0.4274,
+      "lam_m": 1.0,
+      "alpha_m": 0.15,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4234,
+      "lam_s": 4.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.4313,
+      "test_bal": 0.4337,
+      "sec": 107.1
+    },
+    "L23_mlp": {
+      "oof_mahal": 0.459,
+      "lam_m": 1.0,
+      "alpha_m": 0.05,
+      "gamma_m": 0.0,
+      "oof_sphere": 0.4508,
+      "lam_s": 2.0,
+      "alpha_s": 0.05,
+      "gamma_s": 0.0,
+      "val_bal": 0.4839,
+      "test_bal": 0.4427,
+      "sec": 109.9
+    },
+    "W_func_res": {
+      "oof_mahal": 0.4034,
+      "lam_m": 1.0,
+      "alpha_m": 0.15,
+      "gamma_m": 0.15,
+      "oof_sphere": 0.3972,
+      "lam_s": 1.0,
+      "alpha_s": 0.15,
+      "gamma_s": 0.15,
+      "val_bal": 0.367,
+      "test_bal": 0.4014,
+      "sec": 141.1
+    },
+    "W_punct_res": {
+      "oof_mahal": 0.3617,
+      "lam_m": 1.0,
+      "alpha_m": 0.25,
+      "gamma_m": 0.15,
+      "oof_sphere": 0.363,
+      "lam_s": 1.0,
+      "alpha_s": 0.15,
+      "gamma_s": 0.15,
+      "val_bal": 0.345,
+      "test_bal": 0.3961,
+      "sec": 139.3
+    }
+  },
+  "exp2_pangram_multivoice": {},
+  "elapsed_min": 21.83
+}

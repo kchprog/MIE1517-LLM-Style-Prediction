@@ -1,0 +1,394 @@
+{
+  "va25_partition_ari": 1.0,
+  "zero_weight_max_marginal_diff": 0.0,
+  "m1_singleton_perturbations": 0,
+  "track_a_zero_va25_fit_ladder": {
+    "I0_Reference_82p60": {
+      "overall_ba_pct": 82.6,
+      "correct": 565,
+      "total": 684,
+      "rescued_vs_I0": 0,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 0,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.04,
+        89.47
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        142,
+        153
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 50,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 52,
+        "3-cycle": 42,
+        ">=4-cycle": 25
+      }
+    },
+    "I1a_Clean25600D_Q1Protected": {
+      "overall_ba_pct": 82.6,
+      "correct": 565,
+      "total": 684,
+      "rescued_vs_I0": 0,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 0,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.04,
+        89.47
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        142,
+        153
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 50,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 52,
+        "3-cycle": 42,
+        ">=4-cycle": 25
+      }
+    },
+    "I1b_Hodge_ExistingExperts_Only": {
+      "overall_ba_pct": 82.75,
+      "correct": 566,
+      "total": 684,
+      "rescued_vs_I0": 1,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 1,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.63,
+        89.47
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        143,
+        153
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 49,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 54,
+        "3-cycle": 39,
+        ">=4-cycle": 25
+      },
+      "lam_tr55_cv": 6.0,
+      "df_eff": 26.21,
+      "tr55_5fold_cv_ba_pct": 75.4
+    },
+    "I2_Hodge_Plus_True25k_CondGauss640_Odd1920": {
+      "overall_ba_pct": 82.6,
+      "correct": 565,
+      "total": 684,
+      "rescued_vs_I0": 2,
+      "broken_vs_I0": 2,
+      "net_gain_vs_I0": 0,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.63,
+        88.89
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        143,
+        152
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 50,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 58,
+        "3-cycle": 36,
+        ">=4-cycle": 25
+      },
+      "lam_tr55_cv": 6.0,
+      "df_eff": 30.22,
+      "tr55_5fold_cv_ba_pct": 75.61
+    },
+    "I4_Q4Gated_Hodge_Full13Ch_CondPoisson64_XPerpCG": {
+      "overall_ba_pct": 83.04,
+      "correct": 568,
+      "total": 684,
+      "rescued_vs_I0": 3,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 3,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.63,
+        90.64
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        143,
+        155
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 47,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 58,
+        "3-cycle": 33,
+        ">=4-cycle": 25
+      },
+      "lam_tr55_cv": 14.0,
+      "df_eff": 28.9,
+      "tr55_5fold_cv_ba_pct": 75.54
+    }
+  },
+  "track_b_strict_nested_5fold_va25_oof_ladder": {
+    "I1b_Hodge_ExistingExperts_Only": {
+      "overall_ba_pct": 82.31,
+      "correct": 563,
+      "total": 684,
+      "rescued_vs_I0": 0,
+      "broken_vs_I0": 2,
+      "net_gain_vs_I0": -2,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.04,
+        88.3
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        142,
+        151
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 52,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 54,
+        "3-cycle": 42,
+        ">=4-cycle": 25
+      }
+    },
+    "I2_Hodge_Plus_True25k_CondGauss640_Odd1920": {
+      "overall_ba_pct": 82.6,
+      "correct": 565,
+      "total": 684,
+      "rescued_vs_I0": 2,
+      "broken_vs_I0": 2,
+      "net_gain_vs_I0": 0,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.63,
+        88.89
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        143,
+        152
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 50,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 58,
+        "3-cycle": 36,
+        ">=4-cycle": 25
+      }
+    },
+    "I4_Q4Gated_Hodge_Full13Ch_CondPoisson64_XPerpCG": {
+      "overall_ba_pct": 83.04,
+      "correct": 568,
+      "total": 684,
+      "rescued_vs_I0": 3,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 3,
+      "quartiles_pct": [
+        78.95,
+        78.95,
+        83.63,
+        90.64
+      ],
+      "quartiles_correct": [
+        135,
+        135,
+        143,
+        155
+      ],
+      "clade_errors": {
+        "Claude_Opus_Sonnet": 8,
+        "GPT_Family": 19,
+        "Gemini_Family": 19,
+        "Fable_GLM_Kimi": 47,
+        "CrossClade": 23
+      },
+      "cycle_error_rows": {
+        "2-cycle": 58,
+        "3-cycle": 33,
+        ">=4-cycle": 25
+      }
+    }
+  },
+  "elapsed_sec": 188.65,
+  "frozen_holdout_te20": {
+    "partition_ari": 1.0,
+    "I0_reference": {
+      "overall_ba_pct": 78.85,
+      "correct": 440,
+      "total": 558,
+      "rescued_vs_I0": 0,
+      "broken_vs_I0": 0,
+      "net_gain_vs_I0": 0,
+      "quartiles_pct": [
+        72.26,
+        77.46,
+        78.1,
+        87.32
+      ],
+      "quartiles_correct": [
+        99,
+        110,
+        107,
+        124
+      ],
+      "clade_errors": {
+        "GPT_Family": 25,
+        "Fable_GLM_Kimi": 36,
+        "Gemini_Family": 24,
+        "CrossClade": 31,
+        "Claude_Opus_Sonnet": 2
+      },
+      "cycle_error_rows": {
+        "2-cycle": 76,
+        "3-cycle": 18,
+        ">=4-cycle": 24
+      }
+    },
+    "track_a_zero_va25_fit_stage_i": {
+      "bal_acc": 0.7956989247311828,
+      "auroc_ovr": 0.9885025810532329,
+      "lab_bal_acc": 0.8758064516129033,
+      "lab_auroc_ovr": 0.9912289558623417,
+      "top3": 0.9767025089605734,
+      "top5": 0.996415770609319,
+      "true_lab_block": 0.921146953405018,
+      "cross_lab_miss": 0.07885304659498205,
+      "audit": {
+        "overall_ba_pct": 79.57,
+        "correct": 444,
+        "total": 558,
+        "rescued_vs_I0": 4,
+        "broken_vs_I0": 0,
+        "net_gain_vs_I0": 4,
+        "quartiles_pct": [
+          72.26,
+          77.46,
+          79.56,
+          88.73
+        ],
+        "quartiles_correct": [
+          99,
+          110,
+          109,
+          126
+        ],
+        "clade_errors": {
+          "GPT_Family": 25,
+          "Fable_GLM_Kimi": 33,
+          "Gemini_Family": 24,
+          "CrossClade": 31,
+          "Claude_Opus_Sonnet": 1
+        },
+        "cycle_error_rows": {
+          "2-cycle": 70,
+          "3-cycle": 24,
+          ">=4-cycle": 20
+        }
+      }
+    },
+    "track_b_va25_calibrated_stage_i": {
+      "bal_acc": 0.7903225806451613,
+      "auroc_ovr": 0.9884413703046254,
+      "lab_bal_acc": 0.8758064516129033,
+      "lab_auroc_ovr": 0.9911260305771231,
+      "top3": 0.9767025089605734,
+      "top5": 0.996415770609319,
+      "true_lab_block": 0.921146953405018,
+      "cross_lab_miss": 0.07885304659498205,
+      "audit": {
+        "overall_ba_pct": 79.03,
+        "correct": 441,
+        "total": 558,
+        "rescued_vs_I0": 3,
+        "broken_vs_I0": 2,
+        "net_gain_vs_I0": 1,
+        "quartiles_pct": [
+          72.26,
+          77.46,
+          78.1,
+          88.03
+        ],
+        "quartiles_correct": [
+          99,
+          110,
+          107,
+          125
+        ],
+        "clade_errors": {
+          "GPT_Family": 25,
+          "Fable_GLM_Kimi": 36,
+          "Gemini_Family": 24,
+          "CrossClade": 31,
+          "Claude_Opus_Sonnet": 1
+        },
+        "cycle_error_rows": {
+          "2-cycle": 72,
+          "3-cycle": 21,
+          ">=4-cycle": 24
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "model_name": "Qwen/Qwen3-1.7B-Base",
+  "layers": [
+    "L4",
+    "L18"
+  ],
+  "peak_vram_gb": 6.52,
+  "throughput_pass_per_sec": 6.84,
+  "checkpoint_mb_compact2L": 50.85,
+  "m18_compact2L_tr55": {
+    "val": {
+      "bal_acc": 0.39766081871345027,
+      "auroc_ovr": 0.9065187478500172,
+      "lab_bal_acc": 0.5572368421052631,
+      "lab_auroc_ovr": 0.9252489096267102,
+      "top3": 0.7426900584795322,
+      "top5": 0.8786549707602339,
+      "true_lab_block": 0.72953216374269,
+      "cross_lab_miss": 0.27046783625730997
+    },
+    "test": {
+      "bal_acc": 0.41577060931899645,
+      "auroc_ovr": 0.906565192847864,
+      "lab_bal_acc": 0.5774193548387098,
+      "lab_auroc_ovr": 0.9235431666663304,
+      "top3": 0.7275985663082437,
+      "top5": 0.8691756272401434,
+      "true_lab_block": 0.7526881720430108,
+      "cross_lab_miss": 0.24731182795698925
+    }
+  },
+  "hc3": {
+    "auroc": 0.9999659863945578,
+    "bal_acc": 0.9952380952380953,
+    "tpr_at_1pct_fpr": 1.0
+  },
+  "zero_shot_18_frontier": {
+    "auroc": 0.8753242874210616,
+    "tpr_at_1pct_fpr": 0.12724014336917563
+  },
+  "lodo_5dom": {
+    "finance": {
+      "auroc": 0.9995833333333334,
+      "tpr_at_1pct_fpr": 0.9958333333333333
+    },
+    "medicine": {
+      "auroc": 0.9996180555555555,
+      "tpr_at_1pct_fpr": 0.9958333333333333
+    },
+    "open_qa": {
+      "auroc": 0.9810416666666667,
+      "tpr_at_1pct_fpr": 0.8916666666666667
+    },
+    "reddit_eli5": {
+      "auroc": 0.9999305555555555,
+      "tpr_at_1pct_fpr": 0.9958333333333333
+    },
+    "wiki_csai": {
+      "auroc": 1.0,
+      "tpr_at_1pct_fpr": 1.0
+    }
+  },
+  "lodo_5dom_mean_auroc": 0.9960347222222221,
+  "lodo_5dom_mean_tpr1": 0.9758333333333333,
+  "elapsed_min": 27.07
+}

@@ -1,0 +1,54 @@
+{
+  "observers_loaded": [
+    {
+      "tag": "glm_edge_1p5b",
+      "repo": "zai-org/glm-edge-1.5b-chat"
+    },
+    {
+      "tag": "glm_edge_4b",
+      "repo": "zai-org/glm-edge-4b-chat"
+    },
+    {
+      "tag": "gemma2_2b",
+      "repo": "unsloth/gemma-2-2b"
+    },
+    {
+      "tag": "phi4_mini_o200k",
+      "repo": "unsloth/Phi-4-mini-instruct"
+    },
+    {
+      "tag": "olmo2_1b",
+      "repo": "allenai/OLMo-2-0425-1B"
+    },
+    {
+      "tag": "smollm2_1p7b",
+      "repo": "HuggingFaceTB/SmolLM2-1.7B"
+    },
+    {
+      "tag": "qwen3_4b",
+      "repo": "Qwen/Qwen3-4B-Base"
+    }
+  ],
+  "n_pool_passages": 5087,
+  "n_features_raw": 196,
+  "standalone_tr55_oof_ind_ba_pct": 21.27,
+  "standalone_va25_ind_ba_pct": 22.81,
+  "standalone_te20_ind_ba_pct": 20.61,
+  "va25_hard_pair_swap_acc_pct": {
+    "claude-fable-5 <-> glm-5.3": 68.42,
+    "claude-fable-5 <-> glm-5.3-flash": 65.79,
+    "glm-5.3 <-> glm-5.3-flash": 50.0,
+    "gemini-3.7-flash <-> gemini-3.8-flash": 50.0,
+    "gpt-5.6-luna <-> gpt-5.6-sol": 78.95,
+    "gpt-5.6-luna <-> gpt-5.6-terra": 73.68
+  },
+  "va25_hard_pair_153ridge_swap_acc_pct": {
+    "claude-fable-5 <-> glm-5.3": 68.42,
+    "claude-fable-5 <-> glm-5.3-flash": 52.63,
+    "glm-5.3 <-> glm-5.3-flash": 55.26,
+    "gemini-3.7-flash <-> gemini-3.8-flash": 60.53,
+    "gpt-5.6-luna <-> gpt-5.6-sol": 68.42,
+    "gpt-5.6-luna <-> gpt-5.6-terra": 76.32
+  },
+  "elapsed_sec": 4476.26
+}

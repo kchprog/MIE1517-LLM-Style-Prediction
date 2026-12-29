@@ -1,0 +1,44 @@
+{
+  "encoders": [
+    {
+      "tag": "roberta_large",
+      "repo": "FacebookAI/roberta-large",
+      "va25_ind_raw_ba_pct": 39.91,
+      "va25_ind_plda_ba_pct": 42.98,
+      "va25_hard_pairs_pct": {
+        "glm-5.3 <-> glm-5.3-flash": 47.37,
+        "claude-fable-5 <-> glm-5.3": 68.42,
+        "claude-fable-5 <-> glm-5.3-flash": 68.42,
+        "claude-fable-5 <-> kimi-k3": 92.11,
+        "gemini-3.7-flash <-> gemini-3.8-flash": 71.05,
+        "gpt-5.6-luna <-> gpt-5.6-sol": 86.84
+      }
+    },
+    {
+      "tag": "deberta_v3_base",
+      "repo": "answerdotai/ModernBERT-base",
+      "va25_ind_raw_ba_pct": 44.15,
+      "va25_ind_plda_ba_pct": 37.43,
+      "va25_hard_pairs_pct": {
+        "glm-5.3 <-> glm-5.3-flash": 55.26,
+        "claude-fable-5 <-> glm-5.3": 63.16,
+        "claude-fable-5 <-> glm-5.3-flash": 71.05,
+        "claude-fable-5 <-> kimi-k3": 94.74,
+        "gemini-3.7-flash <-> gemini-3.8-flash": 76.32,
+        "gpt-5.6-luna <-> gpt-5.6-sol": 86.84
+      }
+    }
+  ],
+  "ensemble_va25_ind_ba_pct": 42.25,
+  "ensemble_va25_hard_pairs_pct": {
+    "glm-5.3 <-> glm-5.3-flash": 50.0,
+    "claude-fable-5 <-> glm-5.3": 65.79,
+    "claude-fable-5 <-> glm-5.3-flash": 68.42,
+    "claude-fable-5 <-> kimi-k3": 94.74,
+    "gemini-3.7-flash <-> gemini-3.8-flash": 71.05,
+    "gpt-5.6-luna <-> gpt-5.6-sol": 81.58
+  },
+  "n_finetune_prompts": 2400,
+  "n_plda_prompts": 1100,
+  "elapsed_sec": 3075.66
+}

@@ -1,6 +1,14 @@
 .dev/
+.tools/
 features/
 __pycache__/
 .ipynb_checkpoints/
 .agents/
 submission/
+*.npz
+*.pt
+*.pth
+*.parquet
+*.pkl
+scratch/
+
