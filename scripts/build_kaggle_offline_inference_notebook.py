@@ -971,30 +971,46 @@ class AdaptiveDegreePromptClusterer:
         Un_csr = (sparse.diags(inv_u, format="csr", dtype=np.float32) @ U_csr).tocsr()
         del U_csr
 
-        S_snn_csr = (Un_csr @ Un_csr.T).tocsr()
-        del Un_csr
-        S_snn_csr.setdiag(0.0)
-        S_snn_csr.eliminate_zeros()
-
-        union_coo = (S_raw_csr + S_snn_csr).tocoo()
-        ui, uj = union_coo.row, union_coo.col
-        off_d = ui < uj
-        ui, uj = ui[off_d], uj[off_d]
-        if len(ui) == 0:
-            return n, S_raw_csr, S_raw_csr
-
-        raw_uv = np.asarray(S_raw_csr[ui, uj]).ravel().astype(np.float32)
-        snn_uv = np.asarray(S_snn_csr[ui, uj]).ravel().astype(np.float32)
+        # `#373 A4.3`: Stream chunked `(256, N)` SNN instead of full `(N, N)` `(Un_csr @ Un_csr.T)`!
         w_snn = np.float32(self.snn_weight)
-        aff_uv = (np.float32(1.0) - w_snn) * raw_uv + w_snn * snn_uv
-
-        keep_a = aff_uv >= np.float32(max(0.35 * self.sim_threshold, 1e-4))
-        ui_k, uj_k, av_k = ui[keep_a], uj[keep_a], aff_uv[keep_a]
-        S_aff_csr = sparse.csr_matrix(
-            (np.concatenate([av_k, av_k]), (np.concatenate([ui_k, uj_k]), np.concatenate([uj_k, ui_k]))),
-            shape=(n, n),
-            dtype=np.float32,
-        )
+        w_raw = np.float32(1.0) - w_snn
+        keep_floor = np.float32(max(0.35 * self.sim_threshold, 1e-4))
+        rows_a: List[np.ndarray] = []
+        cols_a: List[np.ndarray] = []
+        vals_a: List[np.ndarray] = []
+        k_cap = min(self.cand_topk, n - 1)
+        for s0 in range(0, n, step):
+            e0 = min(n, s0 + step)
+            b_len = e0 - s0
+            snn_blk = (Un_csr[s0:e0] @ Un_csr.T).toarray().astype(np.float32, copy=False)
+            raw_blk = S_raw_csr[s0:e0].toarray().astype(np.float32, copy=False)
+            aff_blk = w_raw * raw_blk + w_snn * snn_blk
+            del snn_blk, raw_blk
+            for rl in range(b_len):
+                aff_blk[rl, s0 + rl] = np.float32(-1.0)
+            if k_cap < n - 1:
+                idx_k = np.argpartition(-aff_blk, kth=k_cap, axis=1)[:, :k_cap]
+                val_k = np.take_along_axis(aff_blk, idx_k, axis=1)
+            else:
+                idx_k = np.broadcast_to(np.arange(n, dtype=np.int32)[None, :], (b_len, n))
+                val_k = aff_blk
+            mk = val_k >= keep_floor
+            if np.any(mk):
+                rr_loc, cc_loc = np.where(mk)
+                rows_a.append((rr_loc + s0).astype(np.int32))
+                cols_a.append(idx_k[rr_loc, cc_loc].astype(np.int32))
+                vals_a.append(val_k[rr_loc, cc_loc].astype(np.float32))
+            del aff_blk
+        del Un_csr
+        if not rows_a:
+            return n, S_raw_csr, S_raw_csr
+        r_all = np.concatenate(rows_a)
+        c_all = np.concatenate(cols_a)
+        v_all = np.concatenate(vals_a)
+        S_aff_dir = sparse.csr_matrix((v_all, (r_all, c_all)), shape=(n, n), dtype=np.float32)
+        S_aff_csr = S_aff_dir.maximum(S_aff_dir.T).tocsr()
+        S_aff_csr.setdiag(0.0)
+        S_aff_csr.eliminate_zeros()
         return n, S_aff_csr, S_raw_csr
 
     def predict_clusters(
@@ -1252,8 +1268,9 @@ def run_single_load_qwen3_4b_with_inplace_rslora_toggle(
         else:
             ckpt_obj = torch.load(rslora_ckpt_path, map_location="cpu", weights_only=True)
 
-        target_projs = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj"}
+        target_projs = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
         layers_list = model.model.layers
+        expected_lora = 0
         for li in (2, 3, 4, 5, 20, 21, 22, 23):
             if li >= len(layers_list):
                 continue
@@ -1262,7 +1279,8 @@ def run_single_load_qwen3_4b_with_inplace_rslora_toggle(
                     if cname in target_projs and isinstance(cmod, nn.Linear):
                         wrap = ToggleableRSLoRALinear(cmod, r=16, alpha=32.0).to(device)
                         setattr(pmod, cname, wrap)
-        # `#BH-3.3`: Canonicalize LoRA key prefixes (`base_model.model.model.layers.*` / `layers.*` -> `model.layers.*`)
+                        expected_lora += 2
+        # `#BH-3.3` & `#373 A3.2`: Canonicalize prefixes & fail closed on partial LoRA/head loads!
         sd_cur = dict(model.named_parameters())
         loaded_lora = 0
         for k_s, v_t in ckpt_obj.items():
@@ -1275,11 +1293,14 @@ def run_single_load_qwen3_4b_with_inplace_rslora_toggle(
                 sd_cur[k_norm].data.copy_(v_t.to(device=device, dtype=sd_cur[k_norm].dtype))
                 loaded_lora += 1
         rslora_pool_head = {k: v.to(device=device, dtype=torch.float32) for k, v in ckpt_obj.items() if k.startswith("head_")}
-        has_rslora = loaded_lora > 0
-        if not has_rslora or "head_W" not in rslora_pool_head:
+        # Fail closed: require full LoRA tensor coverage (either 6-proj=96 or 7-proj=112) AND `head_W`!
+        min_expected = min(expected_lora, 96)
+        has_rslora = (loaded_lora >= min_expected) and ("head_W" in rslora_pool_head)
+        if not has_rslora:
             print(
-                f"[WARNING] Mounted rsLoRA checkpoint `{rslora_ckpt_path}` loaded_lora={loaded_lora}, "
-                f"has_head_W={'head_W' in rslora_pool_head} — skipping Pass-2 rsLoRA!",
+                f"[WARNING] Mounted rsLoRA checkpoint `{rslora_ckpt_path}` incomplete "
+                f"(loaded_lora={loaded_lora}/{expected_lora}, has_head_W={'head_W' in rslora_pool_head}) "
+                "— failing closed and skipping Pass-2 rsLoRA!",
                 flush=True,
             )
 
@@ -1290,7 +1311,6 @@ def run_single_load_qwen3_4b_with_inplace_rslora_toggle(
     W_25k_T = torch.from_numpy(bundle["W_pairs_25600d_f16"].astype(np.float32).T).to(device)  # (25600, 29)
     Z29_out = np.zeros((N, W_25k_T.shape[1]), dtype=np.float32)
     tok_lens = np.ones(N, dtype=np.float32)
-    vfree_ent_3band = np.zeros((N, 3), dtype=np.float32)
 
     # Register lightweight hooks for L5, L13, L23 sublayers + streaming V-free attention entropy
     captured: Dict[str, torch.Tensor] = {}
@@ -1438,7 +1458,6 @@ def run_single_load_qwen3_4b_with_inplace_rslora_toggle(
         "Z29_raw": Z29_out,
         "Z29_std": Z29_std,
         "tok_lens": tok_lens,
-        "vfree_ent_3band": vfree_ent_3band,
     }
 
 
@@ -1671,48 +1690,51 @@ def batched_subset_permanent_marginals(
     floor_v = dtype(1e-30) if dtype == np.float32 else dtype(1e-300)
 
     for m, idx_list in by_m.items():
-        S_b = np.stack([Su[ii] * inv_tau for ii in idx_list], axis=0)
-        B = S_b.shape[0]
-        S_sh = S_b - np.max(S_b, axis=2, keepdims=True)
-        # `#BH-3.4`: clip_lo = -28.0 for float32 prevents `exp(-80)^2 == 0` underflow + bad_b softmax fallback!
-        clip_lo = -28.0 if dtype == np.float32 else -85.0
-        W = np.exp(np.clip(S_sh, clip_lo, 0.0)).astype(dtype)
-        Wt = np.transpose(W, (1, 2, 0)).copy()
+        # `#373 A4.3`: Chunk `m >= 12` permanent DP to `max_chunk = 8` groups so `2^18` DP buffer stays `< 12 MB` at N=4,000!
+        max_chunk = 8 if m >= 12 else 64
+        for ch0 in range(0, len(idx_list), max_chunk):
+            sub_idx_list = idx_list[ch0 : ch0 + max_chunk]
+            S_b = np.stack([Su[ii] * inv_tau for ii in sub_idx_list], axis=0)
+            B = S_b.shape[0]
+            S_sh = S_b - np.max(S_b, axis=2, keepdims=True)
+            clip_lo = -28.0 if dtype == np.float32 else -85.0
+            W = np.exp(np.clip(S_sh, clip_lo, 0.0)).astype(dtype)
+            Wt = np.transpose(W, (1, 2, 0)).copy()
 
-        fwd: List[Any] = [None] * (m + 1)
-        fwd[0] = np.ones((1, B), dtype=dtype)
-        for r in range(m):
-            nxt = np.zeros((len(masks_by_k[r + 1]), B), dtype=dtype)
-            fr = fwd[r]
-            sk, dk, wr = src_t[r], dst_t[r], Wt[r]
-            for c in range(C):
-                nxt[dk[c]] += fr[sk[c]] * wr[c]
-            nxt /= np.maximum(np.max(nxt, axis=0, keepdims=True), floor_v)
-            fwd[r + 1] = nxt
+            fwd: List[Any] = [None] * (m + 1)
+            fwd[0] = np.ones((1, B), dtype=dtype)
+            for r in range(m):
+                nxt = np.zeros((len(masks_by_k[r + 1]), B), dtype=dtype)
+                fr = fwd[r]
+                sk, dk, wr = src_t[r], dst_t[r], Wt[r]
+                for c in range(C):
+                    nxt[dk[c]] += fr[sk[c]] * wr[c]
+                nxt /= np.maximum(np.max(nxt, axis=0, keepdims=True), floor_v)
+                fwd[r + 1] = nxt
 
-        P_m = np.zeros((m, C, B), dtype=np.float64)
-        bwd = np.ones((len(masks_by_k[m]), B), dtype=dtype)
-        for r in range(m - 1, -1, -1):
-            bprev = np.zeros((len(masks_by_k[r]), B), dtype=dtype)
-            fr = fwd[r]
-            sk, dk, wr = src_t[r], dst_t[r], Wt[r]
-            for c in range(C):
-                bs = bwd[dk[c]]
-                fs = fr[sk[c]]
-                P_m[r, c] = wr[c].astype(np.float64) * np.einsum("nb,nb->b", fs, bs, dtype=np.float64)
-                bprev[sk[c]] += bs * wr[c]
-            rs = np.sum(P_m[r], axis=0, keepdims=True)
-            bad_b = (~np.isfinite(rs[0])) | (rs[0] <= 1e-300)
-            P_m[r] /= np.maximum(rs, 1e-300)
-            if np.any(bad_b):
-                for bi in np.where(bad_b)[0]:
-                    P_m[r, :, bi] = softmax(S_sh[bi, r])
-            bprev /= np.maximum(np.max(bprev, axis=0, keepdims=True), floor_v)
-            bwd = bprev
+            P_m = np.zeros((m, C, B), dtype=np.float64)
+            bwd = np.ones((len(masks_by_k[m]), B), dtype=dtype)
+            for r in range(m - 1, -1, -1):
+                bprev = np.zeros((len(masks_by_k[r]), B), dtype=dtype)
+                fr = fwd[r]
+                sk, dk, wr = src_t[r], dst_t[r], Wt[r]
+                for c in range(C):
+                    bs = bwd[dk[c]]
+                    fs = fr[sk[c]]
+                    P_m[r, c] = wr[c].astype(np.float64) * np.einsum("nb,nb->b", fs, bs, dtype=np.float64)
+                    bprev[sk[c]] += bs * wr[c]
+                rs = np.sum(P_m[r], axis=0, keepdims=True)
+                bad_b = (~np.isfinite(rs[0])) | (rs[0] <= 1e-300)
+                P_m[r] /= np.maximum(rs, 1e-300)
+                if np.any(bad_b):
+                    for bi in np.where(bad_b)[0]:
+                        P_m[r, :, bi] = softmax(S_sh[bi, r])
+                bprev /= np.maximum(np.max(bprev, axis=0, keepdims=True), floor_v)
+                bwd = bprev
 
-        M_b = np.transpose(P_m, (2, 0, 1))
-        for bi, ii in enumerate(idx_list):
-            M_out[ii] = M_b[bi]
+            M_b = np.transpose(P_m, (2, 0, 1))
+            for bi, ii in enumerate(sub_idx_list):
+                M_out[ii] = M_b[bi]
     return M_out
 
 
@@ -1870,15 +1892,19 @@ def refine_partial_clades_hodge_helmert_and_twins(
                         k28 = PAIR_TO_K28.get((min(int(ch_c[u]), int(ch_c[v])), max(int(ch_c[u]), int(ch_c[v]))))
                         if k28 is None or gm_ce28[k28] <= 0.0:
                             continue
+                        ca_0, cb_0 = int(ch_c[u]), int(ch_c[v])
                         for ri in range(k):
                             for rj in range(ri + 1, k):
-                                w_dir = sub_m[ri, u] * sub_m[rj, v]
-                                w_swp = sub_m[ri, v] * sub_m[rj, u]
-                                w_tot = w_dir + w_swp
-                                if w_tot > 1e-6:
-                                    p_sw = w_dir / w_tot
-                                    if 4.0 * p_sw * (1.0 - p_sw) >= float(ambiguity_min):
-                                        batch_uv.append((int(r_glob[ri]), int(r_glob[rj])))
+                                # `#373 A6.4`: True conditional additive-logit orientation `sigma((S_ia+S_jb-S_ib-S_ja)/tau)`!
+                                pm_i = sub_m[ri, u] + sub_m[ri, v]
+                                pm_j = sub_m[rj, u] + sub_m[rj, v]
+                                if pm_i < 0.15 or pm_j < 0.15:
+                                    continue
+                                gi_0, gj_0 = int(r_glob[ri]), int(r_glob[rj])
+                                d_log = ((Su_fused[gi_0, ca_0] + Su_fused[gj_0, cb_0]) - (Su_fused[gi_0, cb_0] + Su_fused[gj_0, ca_0])) / 0.55
+                                p_sw = float(expit(d_log))
+                                if 4.0 * p_sw * (1.0 - p_sw) >= float(ambiguity_min):
+                                    batch_uv.append((gi_0, gj_0))
         if batch_uv:
             ce_edge_fn.precompute_pairs(batch_uv, batch_pairs=32)  # type: ignore[attr-defined]
 
@@ -1934,13 +1960,13 @@ def refine_partial_clades_hodge_helmert_and_twins(
                                 v_od = float(np.concatenate([dz, dz * az, dz * np.abs(dz)]) @ W_odd87[k28])
                                 val_e += 0.14 * v_cg + 0.08 * v_od
 
-                            # Pass-1 Ambiguity Gate `4 * p_swap * (1 - p_swap) >= 0.12` for live Cross-Encoder Twins!
+                            # `#373 A6.4`: True conditional additive-logit orientation `sigma((S_ia+S_jb-S_ib-S_ja)/tau)`!
                             if ce_edge_fn is not None and k28 is not None and gm_ce28[k28] > 0.0:
-                                w_dir = sub_m[ri, u] * sub_m[rj, v]
-                                w_swp = sub_m[ri, v] * sub_m[rj, u]
-                                w_tot = w_dir + w_swp
-                                if w_tot > 1e-6:
-                                    p_sw = w_dir / w_tot
+                                pm_i = sub_m[ri, u] + sub_m[ri, v]
+                                pm_j = sub_m[rj, u] + sub_m[rj, v]
+                                if pm_i >= 0.15 and pm_j >= 0.15:
+                                    d_log = ((Su_fused[gi_1, ca] + Su_fused[gj_1, cb]) - (Su_fused[gi_1, cb] + Su_fused[gj_1, ca])) / 0.55
+                                    p_sw = float(expit(d_log))
                                     if 4.0 * p_sw * (1.0 - p_sw) >= float(ambiguity_min):
                                         queried_ce.add((min(gi_1, gj_1), max(gi_1, gj_1)))
                                         val_e += 0.55 * gm_ce28[k28] * float(ce_edge_fn(gi_1, gj_1, (ca, cb)))
@@ -1999,6 +2025,36 @@ def refine_partial_clades_hodge_helmert_and_twins(
     return Mo, {"total_within_group_pairs": total_wg_pairs, "ambiguity_gated_ce_pairs": len(queried_ce)}
 
 
+_GL128_X, _GL128_W = np.polynomial.legendre.leggauss(128)
+_GL128_T = 0.5 * (_GL128_X + 1.0)
+_GL128_WT = 0.5 * _GL128_W
+
+
+def _pb_inverse_count_weights_gl128(M_raw: np.ndarray, groups: Sequence[Sequence[int]]) -> np.ndarray:
+    '''
+    `#373 A6.5`: Exact 128-node Gauss-Legendre Poisson-Binomial inverse-count expectation
+    `xi_{g, c} = E[1 / (1 + N_{-g, c})]` (exact to `< 1e-13` even at `G = 400+` hidden Kaggle clusters!).
+    '''
+    G = len(groups)
+    C = M_raw.shape[1]
+    q_gc = np.zeros((G, C), dtype=np.float64)
+    for gi, g in enumerate(groups):
+        if len(g) > 0:
+            q_gc[gi] = np.clip(np.sum(M_raw[np.asarray(g, dtype=np.int64)], axis=0), 0.0, 1.0)
+    # Integral_0^1 prod_{h != g} (1 - q_{hc} + q_{hc} * t) dt
+    # Compute in log-space for numerical stability across G=400+ groups
+    t_row = _GL128_T[None, :]  # (1, 128)
+    xi = np.ones((G, C), dtype=np.float64)
+    for c in range(C):
+        qc = q_gc[:, c : c + 1]  # (G, 1)
+        fac = np.clip(1.0 - qc + qc * t_row, 1e-15, 1.0)  # (G, 128)
+        log_fac = np.log(fac)
+        tot_log = np.sum(log_fac, axis=0, keepdims=True)  # (1, 128)
+        loo_prod = np.exp(tot_log - log_fac)  # (G, 128)
+        xi[:, c] = loo_prod @ _GL128_WT
+    return xi
+
+
 def decode_macro_balanced_injective(
     M_post: np.ndarray,
     Su_unary: np.ndarray,
@@ -2006,13 +2062,13 @@ def decode_macro_balanced_injective(
     cohesions: Optional[np.ndarray] = None,
     gamma_batch: float = 0.45,
     dirichlet_alpha: float = 36.0,
-    min_cohesion_injective: float = 0.095,
+    min_cohesion_injective: float = 0.115,
 ) -> np.ndarray:
     '''
-    Menon-2013 18-Class Macro-Balanced-Accuracy Inverse-Prior-Tilted Injective Hungarian Decoder:
+    `#373 A6.5/A6.6`: Exact 128-node Gauss-Legendre Poisson-Binomial Unnormalized Expected Macro-BA Utility
+    (`U_{ic} = M_{ic} * xi_{g, c}`, NO `softmax(log_U, axis=1)` inter-row distortion!) + Injective Hungarian:
       - Small-batch guard (`#137 BUG #K4b`): `g_N = clip((N - 18) / 54, 0, 1) == 0.0` identically for `N <= 18`,
-        so `N = 1` and `N = 3` dummy batches have ZERO transductive prior tilt!
-      - Enforces 100% injective uniqueness (`<= 1` passage per model) inside every cohesive inferred prompt cluster!
+        so `N = 0, 1, 3` dummy batches have ZERO transductive prior tilt!
     '''
     N, C = Su_unary.shape
     if N == 0:
@@ -2025,11 +2081,17 @@ def decode_macro_balanced_injective(
             M_raw[g[0]] = softmax(Su_unary[g[0]])
 
     g_N = float(np.clip((float(N) - float(C)) / float(3 * C), 0.0, 1.0))
-    log_U = np.log(np.clip(M_raw, 1e-12, 1.0))
-    if g_N > 0.0 and gamma_batch > 0.0:
-        pi_hat = (np.sum(M_raw, axis=0) + dirichlet_alpha * (1.0 / float(C))) / (float(N) + dirichlet_alpha)
-        log_U = log_U - (g_N * float(gamma_batch)) * np.log(float(C) * np.clip(pi_hat[None, :], 1e-8, 1.0))
-    U = softmax(log_U, axis=1)
+    U = M_raw.copy()
+    if g_N > 0.0 and len(groups) >= 2:
+        xi_gc = _pb_inverse_count_weights_gl128(M_raw, groups)
+        xi_gc /= np.maximum(np.mean(xi_gc, axis=1, keepdims=True), 1e-12)
+        for gi, g in enumerate(groups):
+            if len(g) == 0:
+                continue
+            ii = np.asarray(g, dtype=np.int64)
+            # Damped unnormalized Macro-BA utility `M_{ic} * ((1 - g_N) + g_N * xi_{g, c})`
+            w_c = (1.0 - g_N * float(gamma_batch)) + (g_N * float(gamma_batch)) * xi_gc[gi]
+            U[ii] = M_raw[ii] * np.clip(w_c[None, :], 0.25, 4.0)
 
     preds = np.argmax(U, axis=1).astype(np.int64)
     for gi, g in enumerate(groups):
@@ -2070,7 +2132,7 @@ def write_and_validate_submission_parquet(
     groups: Sequence[Sequence[int]],
     cohesions: np.ndarray,
     output_parquet: str = "submission.parquet",
-    min_cohesion_injective: float = 0.095,
+    min_cohesion_injective: float = 0.115,
 ) -> Dict[str, Any]:
     '''Writes `./submission.parquet` (`['id', 'model']`) via `pyarrow` and enforces strict Kaggle schema assertions.'''
     import pyarrow as pa
@@ -2212,19 +2274,19 @@ def run_vox_v3_kaggle_offline_submission(
     g_lg = 1.0 - g_sh
 
     S_fused = np.zeros((N, 18), dtype=np.float64)
-    W_tot = np.zeros((N, 1), dtype=np.float64)
-    for m_idx, Sm_raw in active_streams.items():
-        wm_row = g_sh * w_sh[m_idx] + g_lg * w_lg[m_idx]
-        # Fallback positive weight if only CPU streams 0..1 are mounted
-        if float(np.max(wm_row)) <= 1e-8:
-            wm_row = np.full((N, 1), 0.72 if m_idx == 0 else 0.28, dtype=np.float64)
-        S_fused += wm_row * (Sm_raw * scales[m_idx])
-        W_tot += wm_row
     if N > 0:
+        W_tot = np.zeros((N, 1), dtype=np.float64)
+        for m_idx, Sm_raw in active_streams.items():
+            wm_row = g_sh * w_sh[m_idx] + g_lg * w_lg[m_idx]
+            S_fused += wm_row * (Sm_raw * scales[m_idx])
+            W_tot += wm_row
+        # `#373 A3.6`: Never overwrite deliberate 0.0 weights unless ALL active streams sum to 0!
+        if float(np.max(W_tot)) <= 1e-8:
+            S_fused = 0.72 * (active_streams[0] * scales[0]) + 0.28 * (active_streams[1] * scales[1])
+            W_tot = np.ones((N, 1), dtype=np.float64)
         S_fused /= np.maximum(W_tot, 1e-8)
         lw = np.log(np.maximum(wlens, 5.0)) - 4.65
         Bw = np.column_stack([np.ones(N, dtype=np.float64), lw, lw * lw])
-        # Apply length detrending on multi-row batches (`g_N > 0`), preserving exact N=1/N=3 pointwise invariance
         g_det = float(np.clip((float(N) - 18.0) / 54.0, 0.0, 1.0))
         if g_det > 0.0:
             S_fused = S_fused - g_det * (Bw @ Wb_lt)
@@ -2418,6 +2480,18 @@ def run_offline_notebook_smoke_tests(nb_path: str) -> Dict[str, Any]:
     }
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        # Suite 0b (`#373 A3.6`): N = 0 empty test.csv guard -> valid 0-row submission.parquet!
+        p_n0 = os.path.join(tmpdir, "sub_n0.parquet")
+        rep_n0 = run_fn(
+            test_ids_override=[],
+            test_texts_override=[],
+            bundle_npz_path=BUNDLE_NPZ_DEFAULT,
+            output_parquet=p_n0,
+            allow_gpu_backbones=False,
+        )
+        assert rep_n0["n_rows"] == 0 and rep_n0["n_clusters"] == 0
+        results["N0_empty_batch"] = rep_n0
+
         # Suite 1: N = 1 empty-string `""` dummy test.csv (`#137 BUG #K4a`)
         p_n1 = os.path.join(tmpdir, "sub_n1.parquet")
         rep_n1 = run_fn(

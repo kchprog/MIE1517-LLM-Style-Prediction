@@ -126,7 +126,8 @@ OBSERVER_FAMILY_NAMES: Tuple[str, ...] = (
     "frontier_8b_9b",         # 7: Optional 8B/9B Auxiliary Stream (0.0 in <12GB Lean-Triad!)
 )
 
-LEAN_TRIAD_INDICES: Tuple[int, ...] = (0, 1, 2, 3, 4, 5)
+# `#373 A3.1/A3.5`: Lean-Triad default includes ONLY the 5 streams computed live in the offline notebook!
+LEAN_TRIAD_INDICES: Tuple[int, ...] = (0, 1, 2, 3, 5)
 
 
 def get_process_working_set_mb() -> Tuple[float, float]:
@@ -1047,21 +1048,9 @@ def export_offline_bundle(
     #    (where ALL 8 streams are 100% populated; evaluate `te20_idx` as 0-touch OOS!)
     # -------------------------------------------------------------------------
     print("[4/5] Fitting Lean-Triad (<12GB, 22m 1xT4) & Full-Council Swap-Calibrated Couplers...", flush=True)
-    with np.load(os.path.join(res_dir, "stage_i_full25600d_crossview_within.npz"), allow_pickle=False) as sib:
-        S_joint5120_2699 = sib["S_joint5120_all"].astype(np.float64)
-        S_joint5120_2699 -= S_joint5120_2699.mean(axis=1, keepdims=True)
-
-    S_sv_ind_2699 = np.zeros((N_all, C), dtype=np.float64)
-    sv_path = os.path.join(res_dir, "stage_h2_setvoice_255k_probs.npz")
-    if os.path.exists(sv_path):
-        with np.load(sv_path, allow_pickle=False) as sv:
-            S_sv_ind_2699[tr55_idx] = sv["S_tr_ind_mlp"].astype(np.float64)
-            S_sv_ind_2699[va25_idx] = sv["S_va_ind_mlp"].astype(np.float64)
-            S_sv_ind_2699[te20_idx] = sv["S_te_ind_mlp"].astype(np.float64)
-            S_sv_ind_2699 -= S_sv_ind_2699.mean(axis=1, keepdims=True)
-    oof_qwen4b_base = 0.50 * S_joint5120_2699 + 0.35 * S_sv_ind_2699 + 0.15 * oof_z29
-    oof_qwen4b_base -= oof_qwen4b_base.mean(axis=1, keepdims=True)
-    del S_joint5120_2699, S_sv_ind_2699, oof_z29
+    # `#373 A3.1`: Exact exporter-to-notebook parity — fit Qwen3-4B-Base stream strictly on live-reproducible `oof_z29`!
+    oof_qwen4b_base = oof_z29 - oof_z29.mean(axis=1, keepdims=True)
+    del oof_z29
 
     S_rslora_2699 = np.zeros((N_all, C), dtype=np.float64)
     with np.load(os.path.join(res_dir, "lora_270k_probs.npz"), allow_pickle=True) as ld:
@@ -1191,11 +1180,11 @@ def export_offline_bundle(
         S_det_all -= S_det_all.mean(axis=1, keepdims=True)
         return w_s_full, w_l_full, Wb_lt, S_det_all
 
-    # 1) `< 12 GB`, `< 45 min` (`~22 min`) Single-T4 Lean-Triad Default Coupler (Streams 0..5 ONLY!)
+    # 1) `< 12 GB`, `< 45 min` (`~22 min`) Single-T4 Lean-Triad Default Coupler (5 live-computed streams 0,1,2,3,5 ONLY!)
     w_short_lean_triad, w_long_lean_triad, Wb_length_trend_lean_2699, S_lean_2699 = _fit_two_regime_subset(
         LEAN_TRIAD_INDICES,
-        np.array([0.09, 0.05, 0.31, 0.24, 0.05, 0.26], dtype=np.float64),
-        np.array([0.07, 0.06, 0.34, 0.24, 0.05, 0.24], dtype=np.float64),
+        np.array([0.09, 0.05, 0.33, 0.26, 0.27], dtype=np.float64),
+        np.array([0.07, 0.06, 0.36, 0.26, 0.25], dtype=np.float64),
     )
 
     # 2) Full 8-Stream Council Coupler (when optional `xperp_7obs` or `frontier_8b_9b` are also mounted on 2x T4)
