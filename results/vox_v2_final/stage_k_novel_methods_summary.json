@@ -1,0 +1,2708 @@
+{
+  "benchmark": "Stage K \u2014 20-Rotation Strictly Unbiased Kaggle-Exact Novel Methods Benchmark",
+  "protocol_compliance": {
+    "n_outer_rotations": 20,
+    "rotation_seeds": [
+      42,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119
+    ],
+    "prompt_disjoint_55_25_20_verified": true,
+    "upstream_lean4b_100pct_open_pool_zero_train_csv_leakage": true,
+    "kaggle_exact_shuffled_id_text_only_input": true,
+    "kaggle_exact_id_model_output_validated": true,
+    "metric": "sklearn.metrics.balanced_accuracy_score",
+    "deployment_vram_gb_added_by_novel_methods": 0.0,
+    "deployment_total_lean4b_plus_novel_weights_gb": 8.25,
+    "within_12gb_practical_budget": true,
+    "peak_windows_working_set_mb": 406.65,
+    "within_500mb_windows_ram_cap": true,
+    "total_elapsed_sec": 3404.86
+  },
+  "self_tests_and_invariance_gates": {
+    "status": "PASS",
+    "poisson_binomial_gl32_max_err": 2.7755575615628914e-16,
+    "safe_clusterer_n54_ari": 1.0,
+    "mlls_deconv_uniform_max_err": 1.3183898417423734e-16,
+    "q1_vs_q4_zdict_selfcomp_gap": 0.01951,
+    "ca_sweeps_recorded": 3,
+    "ca_monotonic_gain": 0.008184,
+    "uncached_vs_memoized_exact_match_all_12_methods": true,
+    "row_order_permutation_invariance_all_12_methods": true,
+    "dummy_n1_empty_text_valid_schema": true,
+    "dummy_n3_mixed_empty_valid_schema": true
+  },
+  "signal_orthogonality_audit_20rot_mean": {
+    "pearson_corr_tok_echoes_vs_lean4b_logits": 0.5638,
+    "pearson_corr_xcomp_cadence_vs_lean4b_logits": 0.6845,
+    "pearson_corr_tok_echoes_vs_xcomp_cadence": 0.6392
+  },
+  "distillation_twin_triangle_uneven_m4_16_macro_recall_pct": {
+    "models": [
+      "claude-fable-5",
+      "glm-5.3",
+      "glm-5.3-flash"
+    ],
+    "mean_20rot_recall_pct": {
+      "Lean4B_Base_MicroMAP": 34.187,
+      "Lean4B_Base_MicroHungarian": 34.862,
+      "Lean4B_Base_StageK_HeuristicInvPrior": 35.701,
+      "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": 35.576,
+      "Lean4B_Base_Plus_Novel3_BayesMacroCA": 35.527,
+      "Lean4B_Plus_AllNovel_1_2_3_Full": 34.428
+    },
+    "delta_novel3_vs_micro_hungarian_pp": 0.665,
+    "delta_novel3_vs_micro_map_pp": 1.34
+  },
+  "layouts_20rot_summary": {
+    "full_m18": {
+      "blind_clusterer_mean_ari": 0.99688,
+      "methods": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_ba_pct": 26.129,
+          "sd_ba_pct": 1.79,
+          "se_ba_pct": 0.4,
+          "min_ba_pct": 22.043,
+          "max_ba_pct": 30.108,
+          "per_rotation_ba_pct": [
+            26.88,
+            25.13,
+            24.73,
+            23.3,
+            22.04,
+            26.16,
+            27.65,
+            26.02,
+            26.88,
+            26.9,
+            27.24,
+            27.24,
+            24.19,
+            25.09,
+            27.64,
+            26.7,
+            30.11,
+            24.73,
+            26.88,
+            27.06
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_ba_pct": 28.893,
+          "sd_ba_pct": 1.428,
+          "se_ba_pct": 0.319,
+          "min_ba_pct": 25.681,
+          "max_ba_pct": 32.139,
+          "per_rotation_ba_pct": [
+            27.6,
+            32.14,
+            29.39,
+            31.0,
+            27.96,
+            28.67,
+            29.62,
+            28.73,
+            29.39,
+            25.68,
+            29.93,
+            28.32,
+            30.29,
+            29.75,
+            28.91,
+            28.14,
+            27.42,
+            27.42,
+            29.39,
+            28.14
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_ba_pct": 36.243,
+          "sd_ba_pct": 1.703,
+          "se_ba_pct": 0.381,
+          "min_ba_pct": 32.975,
+          "max_ba_pct": 39.14,
+          "per_rotation_ba_pct": [
+            35.48,
+            34.49,
+            34.95,
+            34.77,
+            32.97,
+            38.17,
+            36.59,
+            39.14,
+            34.41,
+            36.81,
+            37.46,
+            36.02,
+            34.77,
+            36.38,
+            36.25,
+            37.46,
+            38.17,
+            34.23,
+            38.71,
+            37.63
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_ba_pct": 36.225,
+          "sd_ba_pct": 1.709,
+          "se_ba_pct": 0.382,
+          "min_ba_pct": 32.975,
+          "max_ba_pct": 39.14,
+          "per_rotation_ba_pct": [
+            35.48,
+            34.31,
+            34.95,
+            34.77,
+            32.97,
+            38.17,
+            36.78,
+            39.14,
+            34.41,
+            36.81,
+            37.46,
+            36.02,
+            34.77,
+            36.38,
+            36.07,
+            37.46,
+            38.17,
+            34.23,
+            38.71,
+            37.46
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_ba_pct": 75.862,
+          "sd_ba_pct": 1.558,
+          "se_ba_pct": 0.348,
+          "min_ba_pct": 73.118,
+          "max_ba_pct": 78.853,
+          "per_rotation_ba_pct": [
+            75.81,
+            74.8,
+            75.09,
+            76.52,
+            78.85,
+            77.06,
+            77.5,
+            74.99,
+            76.34,
+            76.62,
+            75.09,
+            75.63,
+            74.01,
+            78.14,
+            75.33,
+            73.12,
+            74.37,
+            77.78,
+            76.7,
+            73.48
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_ba_pct": 75.539,
+          "sd_ba_pct": 1.613,
+          "se_ba_pct": 0.361,
+          "min_ba_pct": 72.401,
+          "max_ba_pct": 79.032,
+          "per_rotation_ba_pct": [
+            75.45,
+            75.35,
+            74.91,
+            75.99,
+            79.03,
+            76.7,
+            77.5,
+            74.27,
+            76.52,
+            75.35,
+            74.73,
+            74.73,
+            73.48,
+            77.24,
+            74.79,
+            72.4,
+            73.84,
+            77.24,
+            77.06,
+            74.19
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_ba_pct": 75.539,
+          "sd_ba_pct": 1.613,
+          "se_ba_pct": 0.361,
+          "min_ba_pct": 72.401,
+          "max_ba_pct": 79.032,
+          "per_rotation_ba_pct": [
+            75.45,
+            75.35,
+            74.91,
+            75.99,
+            79.03,
+            76.7,
+            77.5,
+            74.27,
+            76.52,
+            75.35,
+            74.73,
+            74.73,
+            73.48,
+            77.24,
+            74.79,
+            72.4,
+            73.84,
+            77.24,
+            77.06,
+            74.19
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_ba_pct": 75.638,
+          "sd_ba_pct": 1.663,
+          "se_ba_pct": 0.372,
+          "min_ba_pct": 72.76,
+          "max_ba_pct": 79.391,
+          "per_rotation_ba_pct": [
+            75.45,
+            75.0,
+            74.73,
+            77.06,
+            79.39,
+            76.16,
+            77.33,
+            74.8,
+            75.81,
+            75.71,
+            73.66,
+            75.09,
+            73.84,
+            77.24,
+            75.15,
+            72.76,
+            73.84,
+            78.14,
+            77.06,
+            74.55
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_ba_pct": 75.905,
+          "sd_ba_pct": 1.719,
+          "se_ba_pct": 0.384,
+          "min_ba_pct": 73.656,
+          "max_ba_pct": 79.749,
+          "per_rotation_ba_pct": [
+            77.78,
+            74.98,
+            74.19,
+            77.42,
+            79.75,
+            76.7,
+            77.68,
+            74.43,
+            76.16,
+            75.71,
+            75.09,
+            74.73,
+            74.91,
+            78.67,
+            74.8,
+            73.66,
+            73.84,
+            77.06,
+            76.34,
+            74.19
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_ba_pct": 75.53,
+          "sd_ba_pct": 1.607,
+          "se_ba_pct": 0.359,
+          "min_ba_pct": 72.401,
+          "max_ba_pct": 79.032,
+          "per_rotation_ba_pct": [
+            75.45,
+            75.35,
+            74.91,
+            75.99,
+            79.03,
+            76.52,
+            77.5,
+            74.27,
+            76.52,
+            75.35,
+            74.73,
+            74.73,
+            73.48,
+            77.24,
+            74.79,
+            72.4,
+            73.84,
+            77.24,
+            77.06,
+            74.19
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_ba_pct": 75.467,
+          "sd_ba_pct": 1.659,
+          "se_ba_pct": 0.371,
+          "min_ba_pct": 72.401,
+          "max_ba_pct": 79.032,
+          "per_rotation_ba_pct": [
+            75.45,
+            75.16,
+            74.73,
+            75.63,
+            79.03,
+            76.34,
+            77.5,
+            73.91,
+            76.52,
+            75.35,
+            74.73,
+            75.63,
+            73.48,
+            77.24,
+            74.79,
+            72.4,
+            73.66,
+            77.24,
+            77.06,
+            73.48
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_ba_pct": 75.923,
+          "sd_ba_pct": 1.758,
+          "se_ba_pct": 0.393,
+          "min_ba_pct": 73.477,
+          "max_ba_pct": 80.108,
+          "per_rotation_ba_pct": [
+            77.6,
+            75.17,
+            74.55,
+            77.42,
+            80.11,
+            76.88,
+            77.68,
+            74.43,
+            75.99,
+            75.71,
+            75.09,
+            74.73,
+            74.91,
+            78.67,
+            74.79,
+            73.48,
+            73.84,
+            77.06,
+            76.34,
+            74.01
+          ]
+        }
+      },
+      "paired_deltas_vs_Lean4B_MicroHungarian": {
+        "Lean4B_Base_MicroMAP": {
+          "mean_delta_pp": 0.323,
+          "sd_delta_pp": 0.514,
+          "se_delta_pp": 0.115,
+          "t_stat_20rot": 2.808,
+          "wins": 14,
+          "ties": 0,
+          "losses": 6
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_delta_pp": 0.0,
+          "sd_delta_pp": 0.0,
+          "se_delta_pp": 0.0,
+          "t_stat_20rot": 0.0,
+          "wins": 0,
+          "ties": 20,
+          "losses": 0
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_delta_pp": 0.099,
+          "sd_delta_pp": 0.517,
+          "se_delta_pp": 0.116,
+          "t_stat_20rot": 0.855,
+          "wins": 10,
+          "ties": 4,
+          "losses": 6
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_delta_pp": 0.366,
+          "sd_delta_pp": 0.815,
+          "se_delta_pp": 0.182,
+          "t_stat_20rot": 2.01,
+          "wins": 11,
+          "ties": 4,
+          "losses": 5
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_delta_pp": -0.009,
+          "sd_delta_pp": 0.04,
+          "se_delta_pp": 0.009,
+          "t_stat_20rot": -1.0,
+          "wins": 0,
+          "ties": 19,
+          "losses": 1
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_delta_pp": -0.072,
+          "sd_delta_pp": 0.299,
+          "se_delta_pp": 0.067,
+          "t_stat_20rot": -1.081,
+          "wins": 1,
+          "ties": 12,
+          "losses": 7
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_delta_pp": 0.384,
+          "sd_delta_pp": 0.779,
+          "se_delta_pp": 0.174,
+          "t_stat_20rot": 2.207,
+          "wins": 11,
+          "ties": 3,
+          "losses": 6
+        }
+      },
+      "quartiles_q1_to_q4_20rot": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_pct": [
+            20.233,
+            25.196,
+            27.984,
+            30.66
+          ],
+          "sd_pct": [
+            3.606,
+            3.384,
+            4.251,
+            3.741
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_pct": [
+            21.406,
+            27.575,
+            32.953,
+            33.36
+          ],
+          "sd_pct": [
+            3.675,
+            3.752,
+            4.506,
+            3.938
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_pct": [
+            27.257,
+            36.655,
+            39.42,
+            41.173
+          ],
+          "sd_pct": [
+            2.586,
+            4.093,
+            3.855,
+            4.053
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_pct": [
+            27.211,
+            36.69,
+            39.385,
+            41.134
+          ],
+          "sd_pct": [
+            2.629,
+            4.086,
+            3.88,
+            4.058
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_pct": [
+            68.544,
+            73.848,
+            76.799,
+            83.325
+          ],
+          "sd_pct": [
+            2.869,
+            3.496,
+            3.208,
+            2.979
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_pct": [
+            68.673,
+            73.314,
+            76.899,
+            82.683
+          ],
+          "sd_pct": [
+            3.073,
+            3.357,
+            3.119,
+            2.921
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_pct": [
+            68.673,
+            73.314,
+            76.853,
+            82.739
+          ],
+          "sd_pct": [
+            3.073,
+            3.357,
+            3.115,
+            2.951
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_pct": [
+            68.476,
+            73.025,
+            77.16,
+            83.283
+          ],
+          "sd_pct": [
+            3.55,
+            3.381,
+            2.809,
+            3.107
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_pct": [
+            68.41,
+            73.225,
+            77.85,
+            83.328
+          ],
+          "sd_pct": [
+            3.284,
+            3.385,
+            3.314,
+            2.641
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_pct": [
+            68.634,
+            73.314,
+            76.93,
+            82.662
+          ],
+          "sd_pct": [
+            3.045,
+            3.357,
+            3.151,
+            2.921
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_pct": [
+            68.58,
+            73.233,
+            76.856,
+            82.586
+          ],
+          "sd_pct": [
+            3.013,
+            3.415,
+            3.085,
+            3.012
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_pct": [
+            68.329,
+            73.298,
+            77.85,
+            83.379
+          ],
+          "sd_pct": [
+            3.286,
+            3.448,
+            3.38,
+            2.73
+          ]
+        }
+      }
+    },
+    "uneven_m4_16": {
+      "blind_clusterer_mean_ari": 0.99293,
+      "methods": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_ba_pct": 24.768,
+          "sd_ba_pct": 2.501,
+          "se_ba_pct": 0.559,
+          "min_ba_pct": 21.791,
+          "max_ba_pct": 30.302,
+          "per_rotation_ba_pct": [
+            24.29,
+            24.13,
+            21.79,
+            21.82,
+            23.44,
+            23.49,
+            25.08,
+            23.98,
+            22.09,
+            26.19,
+            24.26,
+            24.52,
+            28.02,
+            29.66,
+            23.68,
+            24.2,
+            28.15,
+            21.79,
+            30.3,
+            24.46
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_ba_pct": 27.552,
+          "sd_ba_pct": 2.503,
+          "se_ba_pct": 0.56,
+          "min_ba_pct": 22.196,
+          "max_ba_pct": 32.386,
+          "per_rotation_ba_pct": [
+            29.56,
+            29.39,
+            26.38,
+            25.28,
+            27.08,
+            25.24,
+            25.83,
+            29.8,
+            25.37,
+            26.84,
+            30.96,
+            22.2,
+            28.07,
+            29.71,
+            27.4,
+            27.62,
+            25.14,
+            30.67,
+            32.39,
+            26.11
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_ba_pct": 32.697,
+          "sd_ba_pct": 2.562,
+          "se_ba_pct": 0.573,
+          "min_ba_pct": 29.343,
+          "max_ba_pct": 37.028,
+          "per_rotation_ba_pct": [
+            30.65,
+            33.86,
+            29.94,
+            29.86,
+            30.72,
+            32.82,
+            29.98,
+            31.68,
+            31.35,
+            36.22,
+            35.73,
+            31.34,
+            34.66,
+            37.03,
+            29.64,
+            34.69,
+            33.11,
+            29.34,
+            36.34,
+            34.99
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_ba_pct": 32.601,
+          "sd_ba_pct": 2.798,
+          "se_ba_pct": 0.626,
+          "min_ba_pct": 28.196,
+          "max_ba_pct": 37.903,
+          "per_rotation_ba_pct": [
+            30.28,
+            33.28,
+            30.42,
+            28.74,
+            28.2,
+            33.76,
+            30.36,
+            31.34,
+            33.49,
+            35.68,
+            36.82,
+            32.45,
+            34.78,
+            34.4,
+            28.76,
+            34.78,
+            32.94,
+            29.48,
+            37.9,
+            34.14
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_ba_pct": 68.933,
+          "sd_ba_pct": 3.145,
+          "se_ba_pct": 0.703,
+          "min_ba_pct": 63.247,
+          "max_ba_pct": 77.402,
+          "per_rotation_ba_pct": [
+            67.27,
+            68.26,
+            68.62,
+            66.92,
+            72.37,
+            73.45,
+            77.4,
+            69.65,
+            70.25,
+            65.43,
+            69.56,
+            69.46,
+            66.47,
+            69.13,
+            69.67,
+            63.25,
+            65.69,
+            70.8,
+            68.97,
+            66.02
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_ba_pct": 69.083,
+          "sd_ba_pct": 3.209,
+          "se_ba_pct": 0.718,
+          "min_ba_pct": 63.197,
+          "max_ba_pct": 77.667,
+          "per_rotation_ba_pct": [
+            68.43,
+            68.42,
+            68.7,
+            66.36,
+            73.41,
+            72.53,
+            77.67,
+            69.31,
+            71.0,
+            65.69,
+            69.56,
+            69.3,
+            66.43,
+            69.34,
+            69.96,
+            63.2,
+            65.77,
+            71.57,
+            68.7,
+            66.31
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_ba_pct": 69.179,
+          "sd_ba_pct": 3.282,
+          "se_ba_pct": 0.734,
+          "min_ba_pct": 63.439,
+          "max_ba_pct": 77.667,
+          "per_rotation_ba_pct": [
+            69.15,
+            68.42,
+            68.14,
+            66.45,
+            73.41,
+            73.7,
+            77.67,
+            69.01,
+            70.99,
+            65.69,
+            69.19,
+            70.37,
+            66.43,
+            69.95,
+            69.29,
+            63.44,
+            65.29,
+            71.57,
+            68.7,
+            66.72
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_ba_pct": 69.087,
+          "sd_ba_pct": 3.019,
+          "se_ba_pct": 0.675,
+          "min_ba_pct": 64.338,
+          "max_ba_pct": 77.705,
+          "per_rotation_ba_pct": [
+            68.43,
+            68.82,
+            68.62,
+            66.36,
+            72.17,
+            72.53,
+            77.71,
+            69.34,
+            71.0,
+            65.69,
+            68.84,
+            70.89,
+            66.05,
+            69.34,
+            69.29,
+            64.34,
+            65.81,
+            70.92,
+            68.7,
+            66.91
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_ba_pct": 68.868,
+          "sd_ba_pct": 3.115,
+          "se_ba_pct": 0.696,
+          "min_ba_pct": 63.951,
+          "max_ba_pct": 77.842,
+          "per_rotation_ba_pct": [
+            69.48,
+            67.92,
+            67.68,
+            66.73,
+            70.33,
+            72.55,
+            77.84,
+            69.32,
+            70.65,
+            64.8,
+            68.9,
+            71.24,
+            65.16,
+            69.38,
+            69.68,
+            63.95,
+            65.81,
+            70.61,
+            68.44,
+            66.91
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_ba_pct": 69.187,
+          "sd_ba_pct": 3.298,
+          "se_ba_pct": 0.738,
+          "min_ba_pct": 63.173,
+          "max_ba_pct": 77.667,
+          "per_rotation_ba_pct": [
+            68.83,
+            68.17,
+            68.24,
+            66.38,
+            73.29,
+            73.39,
+            77.67,
+            68.38,
+            70.64,
+            65.69,
+            69.5,
+            70.37,
+            66.69,
+            70.49,
+            69.58,
+            63.17,
+            65.53,
+            72.33,
+            68.7,
+            66.72
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_ba_pct": 68.972,
+          "sd_ba_pct": 3.149,
+          "se_ba_pct": 0.704,
+          "min_ba_pct": 62.755,
+          "max_ba_pct": 76.926,
+          "per_rotation_ba_pct": [
+            68.73,
+            68.55,
+            68.33,
+            67.79,
+            72.91,
+            72.94,
+            76.93,
+            69.59,
+            70.27,
+            65.98,
+            67.86,
+            69.64,
+            66.73,
+            69.61,
+            69.26,
+            62.76,
+            64.78,
+            72.18,
+            68.17,
+            66.43
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_ba_pct": 68.897,
+          "sd_ba_pct": 3.169,
+          "se_ba_pct": 0.709,
+          "min_ba_pct": 63.812,
+          "max_ba_pct": 78.869,
+          "per_rotation_ba_pct": [
+            68.33,
+            67.55,
+            68.13,
+            68.2,
+            69.61,
+            72.69,
+            78.87,
+            68.77,
+            70.45,
+            65.09,
+            69.07,
+            70.73,
+            66.51,
+            68.94,
+            69.79,
+            63.81,
+            65.14,
+            70.66,
+            68.46,
+            67.13
+          ]
+        }
+      },
+      "paired_deltas_vs_Lean4B_MicroHungarian": {
+        "Lean4B_Base_MicroMAP": {
+          "mean_delta_pp": -0.15,
+          "sd_delta_pp": 0.508,
+          "se_delta_pp": 0.114,
+          "t_stat_20rot": -1.325,
+          "wins": 7,
+          "ties": 1,
+          "losses": 12
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_delta_pp": 0.096,
+          "sd_delta_pp": 0.496,
+          "se_delta_pp": 0.111,
+          "t_stat_20rot": 0.866,
+          "wins": 7,
+          "ties": 7,
+          "losses": 6
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_delta_pp": 0.004,
+          "sd_delta_pp": 0.626,
+          "se_delta_pp": 0.14,
+          "t_stat_20rot": 0.029,
+          "wins": 7,
+          "ties": 7,
+          "losses": 6
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_delta_pp": -0.214,
+          "sd_delta_pp": 1.023,
+          "se_delta_pp": 0.229,
+          "t_stat_20rot": -0.937,
+          "wins": 10,
+          "ties": 0,
+          "losses": 10
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_delta_pp": 0.104,
+          "sd_delta_pp": 0.536,
+          "se_delta_pp": 0.12,
+          "t_stat_20rot": 0.871,
+          "wins": 8,
+          "ties": 3,
+          "losses": 9
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_delta_pp": -0.111,
+          "sd_delta_pp": 0.697,
+          "se_delta_pp": 0.156,
+          "t_stat_20rot": -0.714,
+          "wins": 11,
+          "ties": 0,
+          "losses": 9
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_delta_pp": -0.186,
+          "sd_delta_pp": 1.159,
+          "se_delta_pp": 0.259,
+          "t_stat_20rot": -0.718,
+          "wins": 7,
+          "ties": 0,
+          "losses": 13
+        }
+      },
+      "quartiles_q1_to_q4_20rot": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_pct": [
+            21.692,
+            23.253,
+            25.517,
+            28.491
+          ],
+          "sd_pct": [
+            5.663,
+            4.839,
+            6.776,
+            4.553
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_pct": [
+            19.982,
+            26.838,
+            30.537,
+            32.99
+          ],
+          "sd_pct": [
+            4.649,
+            5.415,
+            5.634,
+            6.41
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_pct": [
+            24.553,
+            31.707,
+            35.311,
+            38.409
+          ],
+          "sd_pct": [
+            5.582,
+            6.0,
+            6.409,
+            5.822
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_pct": [
+            24.133,
+            31.671,
+            34.9,
+            38.621
+          ],
+          "sd_pct": [
+            5.965,
+            5.891,
+            6.324,
+            7.324
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_pct": [
+            60.653,
+            64.766,
+            70.39,
+            78.42
+          ],
+          "sd_pct": [
+            4.451,
+            6.157,
+            5.84,
+            4.555
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_pct": [
+            60.939,
+            64.821,
+            70.835,
+            78.418
+          ],
+          "sd_pct": [
+            4.844,
+            5.999,
+            5.319,
+            4.433
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_pct": [
+            60.841,
+            65.083,
+            71.063,
+            78.533
+          ],
+          "sd_pct": [
+            4.977,
+            6.14,
+            5.236,
+            4.346
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_pct": [
+            60.878,
+            64.969,
+            70.543,
+            78.77
+          ],
+          "sd_pct": [
+            4.345,
+            5.992,
+            5.247,
+            4.643
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_pct": [
+            60.614,
+            65.147,
+            70.329,
+            78.239
+          ],
+          "sd_pct": [
+            4.629,
+            6.054,
+            5.109,
+            4.86
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_pct": [
+            60.911,
+            64.849,
+            71.165,
+            78.788
+          ],
+          "sd_pct": [
+            4.958,
+            5.962,
+            5.247,
+            4.47
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_pct": [
+            60.236,
+            64.93,
+            70.858,
+            78.575
+          ],
+          "sd_pct": [
+            5.114,
+            6.323,
+            5.211,
+            4.306
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_pct": [
+            60.661,
+            64.968,
+            70.54,
+            78.507
+          ],
+          "sd_pct": [
+            5.478,
+            5.996,
+            5.36,
+            5.111
+          ]
+        }
+      }
+    },
+    "half_m12": {
+      "blind_clusterer_mean_ari": 0.99442,
+      "methods": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_ba_pct": 25.676,
+          "sd_ba_pct": 2.0,
+          "se_ba_pct": 0.447,
+          "min_ba_pct": 21.17,
+          "max_ba_pct": 30.48,
+          "per_rotation_ba_pct": [
+            25.96,
+            23.1,
+            23.33,
+            25.11,
+            26.96,
+            23.15,
+            25.27,
+            27.95,
+            24.94,
+            26.15,
+            25.7,
+            25.5,
+            26.67,
+            26.53,
+            25.48,
+            25.84,
+            30.48,
+            21.17,
+            27.07,
+            27.15
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_ba_pct": 28.041,
+          "sd_ba_pct": 1.599,
+          "se_ba_pct": 0.358,
+          "min_ba_pct": 25.258,
+          "max_ba_pct": 30.719,
+          "per_rotation_ba_pct": [
+            28.61,
+            28.85,
+            27.94,
+            28.15,
+            27.8,
+            25.26,
+            29.97,
+            26.87,
+            30.27,
+            27.37,
+            30.41,
+            29.11,
+            30.72,
+            28.94,
+            26.39,
+            26.75,
+            27.56,
+            25.27,
+            28.04,
+            26.55
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_ba_pct": 33.25,
+          "sd_ba_pct": 2.7,
+          "se_ba_pct": 0.604,
+          "min_ba_pct": 27.214,
+          "max_ba_pct": 37.213,
+          "per_rotation_ba_pct": [
+            34.15,
+            30.05,
+            32.66,
+            34.02,
+            34.84,
+            32.98,
+            34.35,
+            35.51,
+            37.15,
+            34.35,
+            33.64,
+            29.65,
+            30.38,
+            35.13,
+            29.02,
+            33.64,
+            35.73,
+            27.21,
+            37.21,
+            33.31
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_ba_pct": 33.225,
+          "sd_ba_pct": 2.513,
+          "se_ba_pct": 0.562,
+          "min_ba_pct": 29.192,
+          "max_ba_pct": 36.932,
+          "per_rotation_ba_pct": [
+            34.47,
+            29.27,
+            31.73,
+            33.92,
+            34.77,
+            32.46,
+            33.47,
+            35.64,
+            36.93,
+            35.21,
+            33.24,
+            29.63,
+            30.48,
+            34.9,
+            29.67,
+            33.46,
+            36.3,
+            29.19,
+            36.66,
+            33.12
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_ba_pct": 67.352,
+          "sd_ba_pct": 1.771,
+          "se_ba_pct": 0.396,
+          "min_ba_pct": 65.11,
+          "max_ba_pct": 71.06,
+          "per_rotation_ba_pct": [
+            66.56,
+            65.37,
+            68.47,
+            67.41,
+            69.16,
+            65.49,
+            70.94,
+            66.08,
+            66.22,
+            65.11,
+            68.8,
+            66.7,
+            67.25,
+            68.53,
+            65.26,
+            66.8,
+            65.98,
+            67.1,
+            71.06,
+            68.75
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_ba_pct": 67.215,
+          "sd_ba_pct": 1.829,
+          "se_ba_pct": 0.409,
+          "min_ba_pct": 64.494,
+          "max_ba_pct": 71.171,
+          "per_rotation_ba_pct": [
+            66.32,
+            64.49,
+            68.52,
+            67.55,
+            69.45,
+            64.91,
+            71.17,
+            65.19,
+            66.77,
+            65.09,
+            67.38,
+            66.99,
+            66.78,
+            68.34,
+            65.88,
+            66.14,
+            66.75,
+            67.61,
+            70.83,
+            68.13
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_ba_pct": 67.358,
+          "sd_ba_pct": 1.771,
+          "se_ba_pct": 0.396,
+          "min_ba_pct": 64.933,
+          "max_ba_pct": 71.171,
+          "per_rotation_ba_pct": [
+            66.17,
+            64.93,
+            68.23,
+            68.29,
+            69.45,
+            65.35,
+            71.17,
+            65.77,
+            67.01,
+            65.09,
+            67.89,
+            67.93,
+            66.87,
+            68.37,
+            66.18,
+            65.9,
+            65.98,
+            67.61,
+            70.83,
+            68.11
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_ba_pct": 67.442,
+          "sd_ba_pct": 1.905,
+          "se_ba_pct": 0.426,
+          "min_ba_pct": 64.493,
+          "max_ba_pct": 71.222,
+          "per_rotation_ba_pct": [
+            66.17,
+            65.07,
+            69.09,
+            68.05,
+            69.45,
+            65.52,
+            71.22,
+            65.73,
+            67.01,
+            64.49,
+            68.15,
+            68.65,
+            67.8,
+            68.34,
+            65.01,
+            66.43,
+            66.23,
+            66.83,
+            70.83,
+            68.74
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_ba_pct": 67.598,
+          "sd_ba_pct": 1.803,
+          "se_ba_pct": 0.403,
+          "min_ba_pct": 64.493,
+          "max_ba_pct": 71.044,
+          "per_rotation_ba_pct": [
+            66.0,
+            65.94,
+            69.0,
+            69.18,
+            68.57,
+            65.77,
+            70.37,
+            65.75,
+            66.76,
+            64.49,
+            69.27,
+            68.35,
+            68.21,
+            68.9,
+            65.49,
+            66.43,
+            66.23,
+            67.45,
+            71.04,
+            68.74
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_ba_pct": 67.444,
+          "sd_ba_pct": 1.876,
+          "se_ba_pct": 0.419,
+          "min_ba_pct": 65.094,
+          "max_ba_pct": 71.685,
+          "per_rotation_ba_pct": [
+            66.45,
+            65.11,
+            68.78,
+            68.09,
+            69.45,
+            65.35,
+            71.69,
+            66.12,
+            67.52,
+            65.09,
+            68.15,
+            67.93,
+            66.88,
+            68.62,
+            65.96,
+            65.21,
+            65.73,
+            67.81,
+            70.81,
+            68.11
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_ba_pct": 67.486,
+          "sd_ba_pct": 1.781,
+          "se_ba_pct": 0.398,
+          "min_ba_pct": 64.866,
+          "max_ba_pct": 71.658,
+          "per_rotation_ba_pct": [
+            66.99,
+            66.17,
+            69.62,
+            68.09,
+            69.25,
+            66.3,
+            71.66,
+            67.13,
+            66.93,
+            64.88,
+            67.04,
+            67.03,
+            66.56,
+            68.52,
+            66.16,
+            64.87,
+            65.9,
+            67.59,
+            70.63,
+            68.44
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_ba_pct": 67.81,
+          "sd_ba_pct": 1.988,
+          "se_ba_pct": 0.444,
+          "min_ba_pct": 64.879,
+          "max_ba_pct": 72.795,
+          "per_rotation_ba_pct": [
+            66.56,
+            66.97,
+            69.22,
+            69.17,
+            68.09,
+            66.08,
+            71.57,
+            66.29,
+            66.98,
+            64.88,
+            70.02,
+            68.07,
+            66.82,
+            68.09,
+            66.61,
+            65.56,
+            66.23,
+            67.86,
+            72.79,
+            68.33
+          ]
+        }
+      },
+      "paired_deltas_vs_Lean4B_MicroHungarian": {
+        "Lean4B_Base_MicroMAP": {
+          "mean_delta_pp": 0.137,
+          "sd_delta_pp": 0.585,
+          "se_delta_pp": 0.131,
+          "t_stat_20rot": 1.049,
+          "wins": 11,
+          "ties": 0,
+          "losses": 9
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_delta_pp": 0.143,
+          "sd_delta_pp": 0.393,
+          "se_delta_pp": 0.088,
+          "t_stat_20rot": 1.631,
+          "wins": 10,
+          "ties": 5,
+          "losses": 5
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_delta_pp": 0.227,
+          "sd_delta_pp": 0.627,
+          "se_delta_pp": 0.14,
+          "t_stat_20rot": 1.619,
+          "wins": 12,
+          "ties": 3,
+          "losses": 5
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_delta_pp": 0.383,
+          "sd_delta_pp": 0.848,
+          "se_delta_pp": 0.19,
+          "t_stat_20rot": 2.018,
+          "wins": 12,
+          "ties": 0,
+          "losses": 8
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_delta_pp": 0.229,
+          "sd_delta_pp": 0.519,
+          "se_delta_pp": 0.116,
+          "t_stat_20rot": 1.976,
+          "wins": 14,
+          "ties": 2,
+          "losses": 4
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_delta_pp": 0.271,
+          "sd_delta_pp": 0.795,
+          "se_delta_pp": 0.178,
+          "t_stat_20rot": 1.526,
+          "wins": 12,
+          "ties": 0,
+          "losses": 8
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_delta_pp": 0.596,
+          "sd_delta_pp": 1.03,
+          "se_delta_pp": 0.23,
+          "t_stat_20rot": 2.587,
+          "wins": 15,
+          "ties": 0,
+          "losses": 5
+        }
+      }
+    },
+    "sparse_m6": {
+      "blind_clusterer_mean_ari": 0.99211,
+      "methods": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_ba_pct": 22.056,
+          "sd_ba_pct": 2.046,
+          "se_ba_pct": 0.457,
+          "min_ba_pct": 17.886,
+          "max_ba_pct": 25.182,
+          "per_rotation_ba_pct": [
+            22.69,
+            22.91,
+            20.74,
+            24.4,
+            20.22,
+            18.95,
+            23.44,
+            21.25,
+            24.74,
+            21.4,
+            22.42,
+            22.33,
+            23.04,
+            23.06,
+            17.89,
+            23.6,
+            23.64,
+            18.67,
+            25.18,
+            20.55
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_ba_pct": 23.942,
+          "sd_ba_pct": 2.433,
+          "se_ba_pct": 0.544,
+          "min_ba_pct": 20.396,
+          "max_ba_pct": 29.417,
+          "per_rotation_ba_pct": [
+            24.27,
+            29.42,
+            26.73,
+            22.26,
+            24.37,
+            23.14,
+            20.4,
+            21.79,
+            23.56,
+            26.52,
+            22.03,
+            22.18,
+            22.18,
+            26.69,
+            22.85,
+            21.35,
+            26.56,
+            23.59,
+            27.12,
+            21.82
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_ba_pct": 29.961,
+          "sd_ba_pct": 3.106,
+          "se_ba_pct": 0.694,
+          "min_ba_pct": 23.982,
+          "max_ba_pct": 35.929,
+          "per_rotation_ba_pct": [
+            34.5,
+            35.93,
+            28.41,
+            30.36,
+            32.37,
+            30.6,
+            28.4,
+            28.25,
+            29.38,
+            34.6,
+            29.56,
+            27.97,
+            23.98,
+            32.69,
+            25.84,
+            27.62,
+            31.11,
+            30.89,
+            31.03,
+            25.72
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_ba_pct": 29.693,
+          "sd_ba_pct": 3.489,
+          "se_ba_pct": 0.78,
+          "min_ba_pct": 22.945,
+          "max_ba_pct": 35.617,
+          "per_rotation_ba_pct": [
+            35.62,
+            34.95,
+            28.96,
+            30.59,
+            28.8,
+            30.92,
+            29.37,
+            28.21,
+            26.55,
+            35.5,
+            30.31,
+            27.91,
+            24.09,
+            30.68,
+            25.38,
+            28.08,
+            32.32,
+            29.89,
+            32.77,
+            22.94
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_ba_pct": 63.338,
+          "sd_ba_pct": 4.473,
+          "se_ba_pct": 1.0,
+          "min_ba_pct": 53.818,
+          "max_ba_pct": 70.238,
+          "per_rotation_ba_pct": [
+            64.98,
+            67.71,
+            57.5,
+            67.4,
+            66.4,
+            62.23,
+            68.47,
+            59.97,
+            59.37,
+            63.19,
+            67.16,
+            64.19,
+            53.82,
+            70.24,
+            66.33,
+            57.78,
+            57.55,
+            61.13,
+            66.35,
+            65.01
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_ba_pct": 63.349,
+          "sd_ba_pct": 4.396,
+          "se_ba_pct": 0.983,
+          "min_ba_pct": 54.323,
+          "max_ba_pct": 70.238,
+          "per_rotation_ba_pct": [
+            64.59,
+            67.25,
+            57.93,
+            67.95,
+            66.4,
+            63.82,
+            67.92,
+            59.97,
+            59.37,
+            63.58,
+            66.48,
+            64.81,
+            54.32,
+            70.24,
+            66.33,
+            57.32,
+            56.93,
+            61.13,
+            66.35,
+            64.32
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_ba_pct": 63.707,
+          "sd_ba_pct": 4.694,
+          "se_ba_pct": 1.05,
+          "min_ba_pct": 53.391,
+          "max_ba_pct": 70.45,
+          "per_rotation_ba_pct": [
+            64.98,
+            67.71,
+            58.3,
+            69.01,
+            66.4,
+            65.22,
+            68.38,
+            59.97,
+            57.93,
+            63.58,
+            66.29,
+            66.41,
+            53.39,
+            70.45,
+            66.89,
+            58.27,
+            57.39,
+            61.13,
+            66.35,
+            66.1
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_ba_pct": 63.161,
+          "sd_ba_pct": 4.351,
+          "se_ba_pct": 0.973,
+          "min_ba_pct": 54.323,
+          "max_ba_pct": 70.238,
+          "per_rotation_ba_pct": [
+            64.59,
+            67.25,
+            57.13,
+            67.95,
+            65.84,
+            63.71,
+            67.92,
+            60.43,
+            59.63,
+            63.58,
+            65.55,
+            63.79,
+            54.32,
+            70.24,
+            65.71,
+            57.32,
+            56.93,
+            60.67,
+            66.35,
+            64.32
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_ba_pct": 63.378,
+          "sd_ba_pct": 4.623,
+          "se_ba_pct": 1.034,
+          "min_ba_pct": 53.201,
+          "max_ba_pct": 69.811,
+          "per_rotation_ba_pct": [
+            66.04,
+            67.25,
+            57.5,
+            68.51,
+            66.84,
+            64.98,
+            67.77,
+            59.97,
+            58.86,
+            63.58,
+            66.9,
+            63.79,
+            53.2,
+            69.81,
+            66.5,
+            57.78,
+            56.93,
+            60.67,
+            66.35,
+            64.32
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_ba_pct": 63.807,
+          "sd_ba_pct": 4.469,
+          "se_ba_pct": 0.999,
+          "min_ba_pct": 53.483,
+          "max_ba_pct": 70.45,
+          "per_rotation_ba_pct": [
+            64.43,
+            67.25,
+            57.87,
+            68.51,
+            67.16,
+            65.15,
+            67.92,
+            59.97,
+            59.13,
+            63.58,
+            66.9,
+            66.41,
+            53.48,
+            70.45,
+            67.27,
+            60.09,
+            58.51,
+            60.23,
+            66.43,
+            65.41
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_ba_pct": 63.749,
+          "sd_ba_pct": 4.395,
+          "se_ba_pct": 0.983,
+          "min_ba_pct": 53.433,
+          "max_ba_pct": 71.032,
+          "per_rotation_ba_pct": [
+            63.18,
+            66.79,
+            58.3,
+            69.53,
+            67.87,
+            64.8,
+            67.45,
+            59.55,
+            59.67,
+            63.47,
+            65.69,
+            65.83,
+            53.43,
+            71.03,
+            65.21,
+            61.01,
+            59.11,
+            60.08,
+            67.18,
+            65.8
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_ba_pct": 63.829,
+          "sd_ba_pct": 4.608,
+          "se_ba_pct": 1.03,
+          "min_ba_pct": 53.201,
+          "max_ba_pct": 71.573,
+          "per_rotation_ba_pct": [
+            64.6,
+            68.17,
+            57.93,
+            69.53,
+            66.37,
+            63.58,
+            69.23,
+            60.25,
+            60.33,
+            62.68,
+            65.23,
+            64.4,
+            53.2,
+            71.57,
+            67.62,
+            59.09,
+            59.04,
+            61.19,
+            66.78,
+            65.8
+          ]
+        }
+      },
+      "paired_deltas_vs_Lean4B_MicroHungarian": {
+        "Lean4B_Base_MicroMAP": {
+          "mean_delta_pp": -0.011,
+          "sd_delta_pp": 0.564,
+          "se_delta_pp": 0.126,
+          "t_stat_20rot": -0.087,
+          "wins": 7,
+          "ties": 7,
+          "losses": 6
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_delta_pp": 0.358,
+          "sd_delta_pp": 0.776,
+          "se_delta_pp": 0.173,
+          "t_stat_20rot": 2.067,
+          "wins": 12,
+          "ties": 5,
+          "losses": 3
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_delta_pp": -0.188,
+          "sd_delta_pp": 0.398,
+          "se_delta_pp": 0.089,
+          "t_stat_20rot": -2.106,
+          "wins": 2,
+          "ties": 11,
+          "losses": 7
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_delta_pp": 0.029,
+          "sd_delta_pp": 0.629,
+          "se_delta_pp": 0.141,
+          "t_stat_20rot": 0.209,
+          "wins": 7,
+          "ties": 6,
+          "losses": 7
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_delta_pp": 0.458,
+          "sd_delta_pp": 0.892,
+          "se_delta_pp": 0.199,
+          "t_stat_20rot": 2.297,
+          "wins": 11,
+          "ties": 4,
+          "losses": 5
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_delta_pp": 0.4,
+          "sd_delta_pp": 1.297,
+          "se_delta_pp": 0.29,
+          "t_stat_20rot": 1.379,
+          "wins": 11,
+          "ties": 0,
+          "losses": 9
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_delta_pp": 0.48,
+          "sd_delta_pp": 0.993,
+          "se_delta_pp": 0.222,
+          "t_stat_20rot": 2.16,
+          "wins": 13,
+          "ties": 1,
+          "losses": 6
+        }
+      }
+    },
+    "singleton_m1": {
+      "blind_clusterer_mean_ari": 0.1,
+      "methods": {
+        "Novel1_TokenizerEchoes_0GPU": {
+          "mean_ba_pct": 20.528,
+          "sd_ba_pct": 8.165,
+          "se_ba_pct": 1.826,
+          "min_ba_pct": 8.333,
+          "max_ba_pct": 35.185,
+          "per_rotation_ba_pct": [
+            35.19,
+            32.41,
+            21.3,
+            12.04,
+            8.33,
+            10.19,
+            18.52,
+            28.7,
+            19.44,
+            32.41,
+            25.0,
+            12.22,
+            24.07,
+            12.04,
+            21.3,
+            26.11,
+            15.74,
+            13.89,
+            13.89,
+            27.78
+          ]
+        },
+        "Novel2_CrossComp_CadenceHazard_0GPU": {
+          "mean_ba_pct": 21.069,
+          "sd_ba_pct": 4.711,
+          "se_ba_pct": 1.053,
+          "min_ba_pct": 11.111,
+          "max_ba_pct": 28.704,
+          "per_rotation_ba_pct": [
+            13.89,
+            17.59,
+            25.93,
+            17.59,
+            22.22,
+            16.67,
+            28.7,
+            22.22,
+            24.07,
+            21.76,
+            20.37,
+            20.37,
+            15.74,
+            28.7,
+            25.93,
+            19.07,
+            24.07,
+            11.11,
+            21.3,
+            24.07
+          ]
+        },
+        "Novel1plus2_Combined_0GPU_MicroHung": {
+          "mean_ba_pct": 25.62,
+          "sd_ba_pct": 7.568,
+          "se_ba_pct": 1.692,
+          "min_ba_pct": 9.259,
+          "max_ba_pct": 35.185,
+          "per_rotation_ba_pct": [
+            34.72,
+            12.96,
+            17.59,
+            23.15,
+            22.22,
+            20.37,
+            35.19,
+            32.41,
+            32.41,
+            25.46,
+            34.26,
+            18.52,
+            24.07,
+            24.07,
+            35.19,
+            27.22,
+            9.26,
+            22.22,
+            30.56,
+            30.56
+          ]
+        },
+        "Novel1plus2plus3_Combined_0GPU_BayesMacroCA": {
+          "mean_ba_pct": 26.13,
+          "sd_ba_pct": 7.752,
+          "se_ba_pct": 1.733,
+          "min_ba_pct": 9.259,
+          "max_ba_pct": 37.037,
+          "per_rotation_ba_pct": [
+            29.17,
+            12.96,
+            20.37,
+            23.15,
+            27.78,
+            17.59,
+            35.19,
+            32.41,
+            25.93,
+            31.02,
+            37.04,
+            18.52,
+            25.93,
+            28.7,
+            34.26,
+            30.0,
+            9.26,
+            19.44,
+            36.11,
+            27.78
+          ]
+        },
+        "Lean4B_Base_MicroMAP": {
+          "mean_ba_pct": 61.653,
+          "sd_ba_pct": 7.971,
+          "se_ba_pct": 1.782,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            51.85,
+            75.0,
+            60.19,
+            60.19,
+            68.06,
+            63.43,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            53.7,
+            67.59,
+            55.56,
+            61.85,
+            51.85,
+            69.44,
+            51.85,
+            66.67
+          ]
+        },
+        "Lean4B_Base_MicroHungarian": {
+          "mean_ba_pct": 61.653,
+          "sd_ba_pct": 7.971,
+          "se_ba_pct": 1.782,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            51.85,
+            75.0,
+            60.19,
+            60.19,
+            68.06,
+            63.43,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            53.7,
+            67.59,
+            55.56,
+            61.85,
+            51.85,
+            69.44,
+            51.85,
+            66.67
+          ]
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_ba_pct": 61.838,
+          "sd_ba_pct": 7.989,
+          "se_ba_pct": 1.786,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            51.85,
+            75.0,
+            60.19,
+            60.19,
+            68.06,
+            63.43,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            53.7,
+            69.44,
+            57.41,
+            61.85,
+            51.85,
+            69.44,
+            51.85,
+            66.67
+          ]
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_ba_pct": 61.444,
+          "sd_ba_pct": 7.976,
+          "se_ba_pct": 1.784,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            51.85,
+            75.0,
+            60.19,
+            60.19,
+            68.06,
+            59.26,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            53.7,
+            67.59,
+            55.56,
+            61.85,
+            51.85,
+            69.44,
+            51.85,
+            66.67
+          ]
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_ba_pct": 61.537,
+          "sd_ba_pct": 7.869,
+          "se_ba_pct": 1.76,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            53.7,
+            75.0,
+            60.19,
+            60.19,
+            68.06,
+            59.26,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            53.7,
+            67.59,
+            55.56,
+            61.85,
+            51.85,
+            69.44,
+            51.85,
+            66.67
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_ba_pct": 62.301,
+          "sd_ba_pct": 7.761,
+          "se_ba_pct": 1.735,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 75.0,
+          "per_rotation_ba_pct": [
+            53.7,
+            75.0,
+            60.19,
+            60.19,
+            68.98,
+            63.43,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            55.56,
+            71.3,
+            57.41,
+            61.85,
+            51.85,
+            69.44,
+            54.63,
+            66.67
+          ]
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_ba_pct": 63.319,
+          "sd_ba_pct": 7.088,
+          "se_ba_pct": 1.585,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 73.148,
+          "per_rotation_ba_pct": [
+            53.7,
+            69.44,
+            60.19,
+            65.74,
+            70.37,
+            62.96,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            56.85,
+            55.56,
+            71.3,
+            60.19,
+            61.85,
+            51.85,
+            69.44,
+            60.19,
+            72.22
+          ]
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_ba_pct": 63.667,
+          "sd_ba_pct": 7.906,
+          "se_ba_pct": 1.768,
+          "min_ba_pct": 50.0,
+          "max_ba_pct": 73.148,
+          "per_rotation_ba_pct": [
+            56.48,
+            72.22,
+            60.19,
+            71.3,
+            71.76,
+            62.96,
+            50.0,
+            67.59,
+            68.52,
+            65.28,
+            73.15,
+            51.3,
+            55.56,
+            71.3,
+            60.19,
+            59.07,
+            51.85,
+            72.22,
+            60.19,
+            72.22
+          ]
+        }
+      },
+      "paired_deltas_vs_Lean4B_MicroHungarian": {
+        "Lean4B_Base_MicroMAP": {
+          "mean_delta_pp": 0.0,
+          "sd_delta_pp": 0.0,
+          "se_delta_pp": 0.0,
+          "t_stat_20rot": 0.0,
+          "wins": 0,
+          "ties": 20,
+          "losses": 0
+        },
+        "Lean4B_Base_StageK_HeuristicInvPrior": {
+          "mean_delta_pp": 0.185,
+          "sd_delta_pp": 0.57,
+          "se_delta_pp": 0.127,
+          "t_stat_20rot": 1.453,
+          "wins": 2,
+          "ties": 18,
+          "losses": 0
+        },
+        "Lean4B_Plus_Novel1_TokenizerEchoes": {
+          "mean_delta_pp": -0.208,
+          "sd_delta_pp": 0.932,
+          "se_delta_pp": 0.208,
+          "t_stat_20rot": -1.0,
+          "wins": 0,
+          "ties": 19,
+          "losses": 1
+        },
+        "Lean4B_Plus_Novel1and2_Tok_CrossComp_Cadence": {
+          "mean_delta_pp": -0.116,
+          "sd_delta_pp": 1.039,
+          "se_delta_pp": 0.232,
+          "t_stat_20rot": -0.498,
+          "wins": 1,
+          "ties": 18,
+          "losses": 1
+        },
+        "Lean4B_Base_Plus_Novel3_PoissonBinomial_Only": {
+          "mean_delta_pp": 0.648,
+          "sd_delta_pp": 1.128,
+          "se_delta_pp": 0.252,
+          "t_stat_20rot": 2.57,
+          "wins": 6,
+          "ties": 14,
+          "losses": 0
+        },
+        "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+          "mean_delta_pp": 1.667,
+          "sd_delta_pp": 3.12,
+          "se_delta_pp": 0.698,
+          "t_stat_20rot": 2.389,
+          "wins": 9,
+          "ties": 9,
+          "losses": 2
+        },
+        "Lean4B_Plus_AllNovel_1_2_3_Full": {
+          "mean_delta_pp": 2.014,
+          "sd_delta_pp": 3.552,
+          "se_delta_pp": 0.794,
+          "t_stat_20rot": 2.535,
+          "wins": 9,
+          "ties": 8,
+          "losses": 3
+        }
+      }
+    }
+  },
+  "simulated_public35_vs_private65_lb_shakeup": {
+    "full_m18": {
+      "Lean4B_Base_MicroHungarian": {
+        "prompt_disjoint_pub35_mean_ba_pct": 74.836,
+        "prompt_disjoint_priv65_mean_ba_pct": 75.922,
+        "prompt_disjoint_mean_abs_shakeup_pp": 5.0,
+        "prompt_disjoint_p95_abs_shakeup_pp": 10.501,
+        "random_row_pub35_mean_ba_pct": 75.779,
+        "random_row_priv65_mean_ba_pct": 75.465,
+        "random_row_mean_abs_shakeup_pp": 2.322
+      },
+      "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+        "prompt_disjoint_pub35_mean_ba_pct": 74.707,
+        "prompt_disjoint_priv65_mean_ba_pct": 75.879,
+        "prompt_disjoint_mean_abs_shakeup_pp": 4.884,
+        "prompt_disjoint_p95_abs_shakeup_pp": 10.139,
+        "random_row_pub35_mean_ba_pct": 75.72,
+        "random_row_priv65_mean_ba_pct": 75.37,
+        "random_row_mean_abs_shakeup_pp": 2.194
+      },
+      "Lean4B_Plus_AllNovel_1_2_3_Full": {
+        "prompt_disjoint_pub35_mean_ba_pct": 74.934,
+        "prompt_disjoint_priv65_mean_ba_pct": 76.464,
+        "prompt_disjoint_mean_abs_shakeup_pp": 5.181,
+        "prompt_disjoint_p95_abs_shakeup_pp": 9.662,
+        "random_row_pub35_mean_ba_pct": 76.072,
+        "random_row_priv65_mean_ba_pct": 75.887,
+        "random_row_mean_abs_shakeup_pp": 2.681
+      }
+    },
+    "uneven_m4_16": {
+      "Lean4B_Base_MicroHungarian": {
+        "prompt_disjoint_pub35_mean_ba_pct": 69.219,
+        "prompt_disjoint_priv65_mean_ba_pct": 68.889,
+        "prompt_disjoint_mean_abs_shakeup_pp": 4.431,
+        "prompt_disjoint_p95_abs_shakeup_pp": 10.368,
+        "random_row_pub35_mean_ba_pct": 68.052,
+        "random_row_priv65_mean_ba_pct": 69.833,
+        "random_row_mean_abs_shakeup_pp": 3.166
+      },
+      "Lean4B_Base_Plus_Novel3_BayesMacroCA": {
+        "prompt_disjoint_pub35_mean_ba_pct": 68.949,
+        "prompt_disjoint_priv65_mean_ba_pct": 68.825,
+        "prompt_disjoint_mean_abs_shakeup_pp": 4.908,
+        "prompt_disjoint_p95_abs_shakeup_pp": 10.44,
+        "random_row_pub35_mean_ba_pct": 67.761,
+        "random_row_priv65_mean_ba_pct": 69.746,
+        "random_row_mean_abs_shakeup_pp": 3.681
+      },
+      "Lean4B_Plus_AllNovel_1_2_3_Full": {
+        "prompt_disjoint_pub35_mean_ba_pct": 69.099,
+        "prompt_disjoint_priv65_mean_ba_pct": 68.586,
+        "prompt_disjoint_mean_abs_shakeup_pp": 4.407,
+        "prompt_disjoint_p95_abs_shakeup_pp": 10.056,
+        "random_row_pub35_mean_ba_pct": 67.965,
+        "random_row_priv65_mean_ba_pct": 69.524,
+        "random_row_mean_abs_shakeup_pp": 3.427
+      }
+    }
+  },
+  "per_rotation_learned_novel_weights": [
+    {
+      "rot_seed": 42,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 101,
+      "w_tok": 0.15,
+      "w_comp": 0.1,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 102,
+      "w_tok": 0.15,
+      "w_comp": 0.03,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 103,
+      "w_tok": 0.15,
+      "w_comp": 0.1,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 104,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 105,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 2
+    },
+    {
+      "rot_seed": 106,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 107,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.2,
+      "n_active_xcomp_pairs": 2
+    },
+    {
+      "rot_seed": 108,
+      "w_tok": 0.06,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 109,
+      "w_tok": 0.03,
+      "w_comp": 0.0,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 110,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.2,
+      "n_active_xcomp_pairs": 2
+    },
+    {
+      "rot_seed": 111,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.2,
+      "n_active_xcomp_pairs": 3
+    },
+    {
+      "rot_seed": 112,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.2,
+      "n_active_xcomp_pairs": 4
+    },
+    {
+      "rot_seed": 113,
+      "w_tok": 0.0,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 114,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 115,
+      "w_tok": 0.06,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 6
+    },
+    {
+      "rot_seed": 116,
+      "w_tok": 0.15,
+      "w_comp": 0.0,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 117,
+      "w_tok": 0.15,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.4,
+      "n_active_xcomp_pairs": 4
+    },
+    {
+      "rot_seed": 118,
+      "w_tok": 0.0,
+      "w_comp": 0.15,
+      "xcomp_edge_scale": 0.0,
+      "n_active_xcomp_pairs": 0
+    },
+    {
+      "rot_seed": 119,
+      "w_tok": 0.03,
+      "w_comp": 0.0,
+      "xcomp_edge_scale": 0.2,
+      "n_active_xcomp_pairs": 4
+    }
+  ]
+}

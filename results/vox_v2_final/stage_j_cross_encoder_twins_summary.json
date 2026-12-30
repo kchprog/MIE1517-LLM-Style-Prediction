@@ -1,0 +1,55 @@
+{
+  "encoders": [
+    {
+      "tag": "modernbert_base",
+      "repo": "answerdotai/ModernBERT-base",
+      "n_steps": 520,
+      "open_pool_calib_primary6_swap_pct": {
+        "claude-fable-5 <-> glm-5.3": 56.12,
+        "claude-fable-5 <-> glm-5.3-flash": 57.94,
+        "claude-fable-5 <-> kimi-k3": 81.13,
+        "gemini-3.7-flash <-> gemini-3.8-flash": 63.2,
+        "glm-5.3 <-> glm-5.3-flash": 53.12,
+        "gpt-5.6-luna <-> gpt-5.6-sol": 70.0
+      },
+      "elapsed_sec": 776.55
+    },
+    {
+      "tag": "roberta_base",
+      "repo": "FacebookAI/roberta-base",
+      "n_steps": 520,
+      "open_pool_calib_primary6_swap_pct": {
+        "claude-fable-5 <-> glm-5.3": 50.0,
+        "claude-fable-5 <-> glm-5.3-flash": 57.94,
+        "claude-fable-5 <-> kimi-k3": 90.57,
+        "gemini-3.7-flash <-> gemini-3.8-flash": 70.4,
+        "glm-5.3 <-> glm-5.3-flash": 55.62,
+        "gpt-5.6-luna <-> gpt-5.6-sol": 75.0
+      },
+      "elapsed_sec": 450.78
+    }
+  ],
+  "n_open_pool_clean_rows": 270528,
+  "n_open_pool_train_prompts": 43154,
+  "n_open_pool_calib_prompts": 900,
+  "q1_short_crop_prob": 0.4,
+  "q1_short_crop_word_range": [
+    36,
+    65
+  ],
+  "zero_train_csv_in_sgd": true,
+  "zero_va25_rms_normalization": true,
+  "te20_touched": false,
+  "va25_blind_cluster_ari": 1.0,
+  "tr_blind_edges": 12359,
+  "va_blind_edges": 5814,
+  "elapsed_sec": 1836.58,
+  "va25_readonly_primary6_swap_pct": {
+    "claude-fable-5 <-> glm-5.3": 76.32,
+    "claude-fable-5 <-> glm-5.3-flash": 68.42,
+    "claude-fable-5 <-> kimi-k3": 89.47,
+    "gemini-3.7-flash <-> gemini-3.8-flash": 73.68,
+    "glm-5.3 <-> glm-5.3-flash": 68.42,
+    "gpt-5.6-luna <-> gpt-5.6-sol": 84.21
+  }
+}

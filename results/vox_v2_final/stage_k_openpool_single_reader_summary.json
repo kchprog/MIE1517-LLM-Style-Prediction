@@ -1,0 +1,169 @@
+{
+  "gpu": "Tesla T4",
+  "open_pool_coverage_pct": 100.0,
+  "n_open_pool_clean_rows": 270528,
+  "n_open_pool_visited_pass1": 270528,
+  "n_open_pool_train_rows": 270528,
+  "n_open_pool_train_prompts": 59557,
+  "n_open_pool_calib_rows": 18079,
+  "n_open_pool_calib_prompts": 1100,
+  "salami_slice_target_rows": 18000,
+  "full_270k_sweep_100pct": true,
+  "hard_mining_rounds": 2,
+  "q1_short_crop_prob": 0.35,
+  "q1_short_crop_word_range": [
+    36,
+    65
+  ],
+  "zero_train_csv_in_sgd": true,
+  "zero_train_csv_in_openpool_ens_stream": true,
+  "active_fold_domain_adapted_streams_exported": [
+    "logits_2699_dom_tr55",
+    "logits_2699_dom_dev119"
+  ],
+  "zero_leakage_across_all_150_comp_prompts": true,
+  "te20_labels_accessed": false,
+  "encoders": [
+    {
+      "stream_weights": [
+        2.248,
+        0.2973,
+        0.3348,
+        0.0,
+        0.19,
+        0.2736,
+        0.6215
+      ],
+      "openpool_oof_fused_acc_pct": 59.22,
+      "openpool_oof_neural_acc_pct": 58.78,
+      "openpool_oof_plda_acc_pct": 56.93,
+      "tag": "modernbert_base",
+      "repo": "answerdotai/ModernBERT-base",
+      "fp16_weights_mb": 290.1,
+      "pass1_unique_train_rows_visited": 270528,
+      "open_pool_coverage_pct": 100.0,
+      "n_pass1_salami_slices": 17,
+      "effective_batch_size": 72,
+      "final_micro_batch_size": 72,
+      "oom_halving_events": 0,
+      "pass1_live_acc_pct": 46.67,
+      "hard_negative_mining_rounds": [
+        {
+          "margin_threshold": 0.65,
+          "n_hard_rows_pool": 174008,
+          "pct_hard_rows_pool": 64.32,
+          "n_mined_batches": 827,
+          "top6_confusion_weighted_pairs": {
+            "gpt-5.6-luna <-> gpt-5.6-sol": 7.115,
+            "gpt-5.6-sol <-> gpt-5.6-terra": 6.656,
+            "gemini-3.6-flash <-> gemini-3.8-flash": 6.175,
+            "gemini-3.7-flash <-> gemini-3.8-flash": 5.53,
+            "gpt-5.6-luna <-> gpt-5.6-terra": 5.386,
+            "claude-fable-5 <-> glm-5.3-flash": 5.292
+          },
+          "live_hard_batch_acc_pct": 42.58
+        },
+        {
+          "margin_threshold": 0.45,
+          "n_hard_rows_pool": 158295,
+          "pct_hard_rows_pool": 58.51,
+          "n_mined_batches": 527,
+          "top6_confusion_weighted_pairs": {
+            "gpt-5.6-luna <-> gpt-5.6-sol": 7.48,
+            "gpt-5.6-sol <-> gpt-5.6-terra": 7.227,
+            "gemini-3.7-flash <-> gemini-3.8-flash": 6.325,
+            "gpt-5.6-luna <-> gpt-5.6-terra": 6.007,
+            "glm-5.3 <-> glm-5.3-flash": 5.673,
+            "claude-fable-5 <-> glm-5.3": 5.279
+          },
+          "live_hard_batch_acc_pct": 49.49
+        }
+      ],
+      "comp_2699_extract_sec": 14.7,
+      "est_4000_rows_extract_sec": 21.78,
+      "elapsed_sec": 7417.38
+    },
+    {
+      "stream_weights": [
+        1.6737,
+        0.4833,
+        0.6185,
+        0.4608,
+        0.2802,
+        0.3843,
+        0.6921
+      ],
+      "openpool_oof_fused_acc_pct": 56.23,
+      "openpool_oof_neural_acc_pct": 54.77,
+      "openpool_oof_plda_acc_pct": 55.15,
+      "tag": "roberta_base",
+      "repo": "FacebookAI/roberta-base",
+      "fp16_weights_mb": 243.6,
+      "pass1_unique_train_rows_visited": 270528,
+      "open_pool_coverage_pct": 100.0,
+      "n_pass1_salami_slices": 17,
+      "effective_batch_size": 72,
+      "final_micro_batch_size": 72,
+      "oom_halving_events": 0,
+      "pass1_live_acc_pct": 45.24,
+      "hard_negative_mining_rounds": [
+        {
+          "margin_threshold": 0.65,
+          "n_hard_rows_pool": 178086,
+          "pct_hard_rows_pool": 65.83,
+          "n_mined_batches": 827,
+          "top6_confusion_weighted_pairs": {
+            "gpt-5.6-luna <-> gpt-5.6-sol": 6.471,
+            "gemini-3.6-flash <-> gemini-3.8-flash": 6.428,
+            "gpt-5.6-sol <-> gpt-5.6-terra": 6.168,
+            "gpt-5.6-luna <-> gpt-5.6-terra": 5.202,
+            "gemini-3.1-pro-preview <-> gemini-3.6-flash": 5.182,
+            "gemini-3.7-flash <-> gemini-3.8-flash": 5.168
+          },
+          "live_hard_batch_acc_pct": 39.31
+        },
+        {
+          "margin_threshold": 0.45,
+          "n_hard_rows_pool": 163600,
+          "pct_hard_rows_pool": 60.47,
+          "n_mined_batches": 527,
+          "top6_confusion_weighted_pairs": {
+            "gpt-5.6-luna <-> gpt-5.6-sol": 6.959,
+            "gpt-5.6-sol <-> gpt-5.6-terra": 6.667,
+            "gpt-5.6-luna <-> gpt-5.6-terra": 5.798,
+            "gemini-3.7-flash <-> gemini-3.8-flash": 5.749,
+            "gemini-3.6-flash <-> gemini-3.8-flash": 4.939,
+            "glm-5.3 <-> glm-5.3-flash": 4.88
+          },
+          "live_hard_batch_acc_pct": 45.76
+        }
+      ],
+      "comp_2699_extract_sec": 7.41,
+      "est_4000_rows_extract_sec": 10.98,
+      "elapsed_sec": 4338.62
+    }
+  ],
+  "ensemble_backbone_weights": [
+    0.6525,
+    0.3475
+  ],
+  "ensemble_logit_scale": 1.0983,
+  "openpool_oof_ensemble_single_passage_acc_pct": 60.0,
+  "elapsed_sec": 11840.6,
+  "readonly_dev_diagnostics_zero_fit": {
+    "tr55_openpool_only_single_passage_ba_pct": 57.58,
+    "va25_openpool_only_single_passage_ba_pct": 57.6,
+    "va25_domain_adapted_from_tr55_single_passage_ba_pct": 58.04,
+    "dev119_domain_adapted_10fold_oof_single_passage_ba_pct": 57.82,
+    "va25_single_passage_quartiles_pct": [
+      42.69,
+      52.63,
+      64.91,
+      70.18
+    ],
+    "va25_per_backbone_ba_pct": {
+      "modernbert_base": 54.24,
+      "roberta_base": 54.53
+    }
+  }
+}

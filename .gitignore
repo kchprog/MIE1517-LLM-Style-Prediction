@@ -10,5 +10,8 @@ submission/
 *.pth
 *.parquet
 *.pkl
+*.safetensors
+*.bin
 scratch/
+results/**/_tmp_*
 
