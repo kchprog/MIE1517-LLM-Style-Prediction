@@ -1,0 +1,86 @@
+{
+  "schema_version": "stage_m_v1",
+  "backbone": "qwen3_8b",
+  "repo": "Qwen/Qwen3-8B-Base",
+  "pool_mode": "reader_b",
+  "loss_mode": "ce",
+  "pilot_rows": 6000,
+  "gpu": "Tesla T4",
+  "peak_vram_allocated_gb": 7.27,
+  "peak_vram_reserved_gb": 7.74,
+  "reload_raw_text_max_diff": 0.005248,
+  "reload_raw_text_cos_sim": 1.0,
+  "te20_labels_accessed": false,
+  "zero_train_csv_in_gradient_descent": true,
+  "partition_counts": {
+    "train": 243578,
+    "head_fit": 18899,
+    "val": 8051
+  },
+  "train_telemetry": {
+    "live_acc_pct": 27.33,
+    "rows_attempted": 6000,
+    "rows_committed": 6000,
+    "session_rows_committed": 6000,
+    "pass_per_sec": 1.345,
+    "non_pad_tok_per_sec": 164.6,
+    "nan_skips": 0,
+    "overflow_skips": 0,
+    "oom_retries": 0,
+    "elapsed_sec": 4460.12
+  },
+  "val_raw_neural_ba_pct": 31.43,
+  "val_multiview_ens_ba_pct": 43.19,
+  "val_quartile_ba_pct": {
+    "Q1": 34.77,
+    "Q2": 41.08,
+    "Q3": 44.9,
+    "Q4": 51.33
+  },
+  "val_per_class_recall_pct": {
+    "claude-fable-5": 41.48,
+    "claude-opus-4-6": 62.54,
+    "claude-opus-4-8": 40.42,
+    "claude-opus-5": 80.61,
+    "claude-sonnet-5": 63.89,
+    "gemini-3.1-pro-preview": 48.34,
+    "gemini-3.6-flash": 32.52,
+    "gemini-3.7-flash": 23.56,
+    "gemini-3.8-flash": 60.26,
+    "glm-5.3": 12.15,
+    "glm-5.3-flash": 16.23,
+    "gpt-5.5": 51.01,
+    "gpt-5.6-luna": 42.79,
+    "gpt-5.6-sol": 39.6,
+    "gpt-5.6-terra": 32.88,
+    "gpt-6-astra": 63.62,
+    "kimi-k3": 31.71,
+    "qwen3.8-max": 33.88
+  },
+  "val_top10_confusions": {
+    "gemini-3.6-flash -> gemini-3.8-flash": 148,
+    "gpt-5.6-terra -> gpt-5.6-sol": 120,
+    "gpt-5.6-luna -> gpt-5.6-sol": 119,
+    "claude-opus-4-8 -> claude-fable-5": 103,
+    "gpt-5.6-sol -> gpt-5.6-luna": 100,
+    "gemini-3.8-flash -> gemini-3.6-flash": 96,
+    "claude-opus-4-8 -> claude-sonnet-5": 95,
+    "gpt-5.6-terra -> gpt-5.6-luna": 93,
+    "claude-opus-4-8 -> claude-opus-4-6": 92,
+    "gpt-5.6-sol -> gpt-5.6-terra": 91
+  },
+  "head_fit_tok_len_percentiles": {
+    "p25": 89,
+    "p50": 130,
+    "p75": 187,
+    "p90": 254,
+    "p95": 285
+  },
+  "head_fit_oof_fused_acc_pct": 47.54,
+  "comp_2699_extract_sec": 517.72,
+  "readonly_dev_diagnostics": {
+    "tr55_openpool_only_ba_pct": 43.11,
+    "va25_openpool_only_ba_pct": 42.84
+  },
+  "elapsed_sec": 10256.63
+}

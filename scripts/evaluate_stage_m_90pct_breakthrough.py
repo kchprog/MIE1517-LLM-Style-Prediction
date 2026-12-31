@@ -86,14 +86,20 @@ from ntl_ext.stage_k_kaggle_uneven_batch_decoder import (
 )
 from ntl_ext.stage_l_unified_vox_v3_hyperopt import (
     DegreeGatedUnifiedVOXV3Decoder,
-    batched_degree_length_permanent_marginals,
+    _canonicalize_groups_for_ca,
 )
 from ntl_ext.stage_m_set_transformer_and_domain_adapt import (
+    DP_TELEMETRY,
     AffineLogitLOOEMDebiaser,
     ExactTwoFactorLOOEMModel,
     LOOEMPairwiseSpecialistDebiaser,
+    batched_exact_b3_forward_and_multi_psi_marginals,
     batched_exact_b3_subset_marginalized_permanent,
+    degree_bin_key,
+    fit_degree_binned_eb_stacker,
+    fit_fold_whitened_domain_adapter,
     fit_tr_oof_simplex_blender,
+    reset_dp_telemetry,
     run_stage_m_self_tests,
 )
 
@@ -656,18 +662,31 @@ def summarize_layout_records(records: Sequence[Dict[str, float]]) -> Dict[str, A
 
 def main() -> None:
     t0 = time.time()
-    res_dir = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else os.path.join(REPO_ROOT, "results", "vox_v2_final")
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("res_dir_pos", nargs="?", default=None)
+    ap.add_argument("--dev", action="store_true", help="Fast <25s/rot development mode (skips Legacy prebaked & intermediate ablations).")
+    ap.add_argument("--mode", choices=("dev", "deploy", "research"), default=None)
+    ap.add_argument("--rotations", type=int, default=0, help="Optional cap on outer rotations (0 = all 20 ROTATION_SEEDS).")
+    cli_args = ap.parse_args()
+
+    eval_mode = cli_args.mode if cli_args.mode is not None else ("dev" if cli_args.dev else "research")
+    is_dev_or_deploy = eval_mode in ("dev", "deploy")
+    active_rot_seeds = ROTATION_SEEDS[: int(cli_args.rotations)] if int(cli_args.rotations) > 0 else list(ROTATION_SEEDS)
+
+    res_dir = cli_args.res_dir_pos if cli_args.res_dir_pos else os.path.join(REPO_ROOT, "results", "vox_v2_final")
     scratch = r"C:\Users\chenk\.gemini\antigravity\brain\f83d56c5-8b48-470d-8f02-b5dbaa0e5b92\scratch"
     train_csv = os.path.join(REPO_ROOT, "train.csv") if os.path.exists(os.path.join(REPO_ROOT, "train.csv")) else os.path.join(scratch, "train.csv")
 
-    print("[Section 0] Running Stage M Exact B3 MVN (<1e-12) + Codex P0 Unavailable-Peer (+1e6) + LOO-EM Self-Tests...", flush=True)
+    print(f"[Section 0] Running Stage M Exact B3 MVN (<1e-12) + Codex P0 Unavailable-Peer (+1e6) + Fast DP Parity Self-Tests (mode={eval_mode})...", flush=True)
     self_test_report = run_stage_m_self_tests()
     print(f"  [PASS] {self_test_report}", flush=True)
 
     df_raw = pd.read_csv(train_csv).reset_index(drop=True)
     tr_idx_s42, va_idx_s42, te_idx_s42 = make_split_55_25_20(df_raw, seed=42)
     rot20_splits: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = [
-        make_split_55_25_20(df_raw, seed=int(rs)) for rs in ROTATION_SEEDS
+        make_split_55_25_20(df_raw, seed=int(rs)) for rs in active_rot_seeds
     ]
     classes = np.array(sorted(df_raw["model"].unique()), dtype=object)
     cls_list = [str(c) for c in classes]
@@ -999,8 +1018,17 @@ def main() -> None:
         g_glob = pk_s["glob_idx"][g_rows_loc]
         r_glob = g_glob[ch_r_loc]
         mg = len(g_rows_loc)
-        gsz = None if use_train_cache else Z640_2699[g_glob].astype(np.float64).sum(0)
-        gsx = None if (use_train_cache or not include_xperp_cg) else Zxp_2699[g_glob].astype(np.float64).sum(0)
+        cg_memo: Optional[Dict[Any, Any]] = pk_s.get("cg_memo") if not use_train_cache else None
+        g_memo_key = (int(g_rows_loc[0]), mg) if cg_memo is not None else None
+        if cg_memo is not None and g_memo_key in cg_memo:
+            gsz, gsx_full = cg_memo[g_memo_key]
+            gsx = gsx_full if include_xperp_cg else None
+        else:
+            gsz = None if use_train_cache else Z640_2699[g_glob].astype(np.float64).sum(0)
+            gsx_full = None if use_train_cache else Zxp_2699[g_glob].astype(np.float64).sum(0)
+            if cg_memo is not None and g_memo_key is not None:
+                cg_memo[g_memo_key] = (gsz, gsx_full)
+            gsx = gsx_full if include_xperp_cg else None
         Sa_sub = pk_s["Sa"][r_abs][:, list(ch_c)] / 0.55
 
         k = len(ch_c)
@@ -1049,19 +1077,32 @@ def main() -> None:
                             vals[7], vals[8] = v_cg, v_odd
                             if include_xperp_cg:
                                 vals[12] = v_xp
+                        elif cg_memo is not None and ckey in cg_memo:
+                            v_cg, v_odd, v_xp = cg_memo[ckey]
+                            vals[7], vals[8] = v_cg, v_odd
+                            if include_xperp_cg:
+                                vals[12] = v_xp
                         else:
                             assert gsz is not None
                             k28 = pm_28_h[pkey]
                             z1, z2 = Z640_2699[g1].astype(np.float64), Z640_2699[g2].astype(np.float64)
-                            vals[7] = score_conditional_gaussian_pair(z1, z2, gsz, mg, W_cg[k28], Lv_cg[k28], Rv_cg[k28], ma_cg[k28])
+                            v_cg = score_conditional_gaussian_pair(z1, z2, gsz, mg, W_cg[k28], Lv_cg[k28], Rv_cg[k28], ma_cg[k28])
                             dz = z1 - z2
                             az = (0.5 * (z1 + z2) - (gsz - z1 - z2) / float(mg - 2)) if mg >= 3 else np.zeros_like(dz)
-                            vals[8] = float(np.dot(np.concatenate([dz, dz * az, dz * np.abs(dz)]), W_odd1920[k28]))
-                            if include_xperp_cg and gsx is not None:
-                                vals[12] = score_conditional_gaussian_pair(
+                            v_odd = float(np.dot(np.concatenate([dz, dz * az, dz * np.abs(dz)]), W_odd1920[k28]))
+                            v_xp = (
+                                score_conditional_gaussian_pair(
                                     Zxp_2699[g1].astype(np.float64), Zxp_2699[g2].astype(np.float64),
-                                    gsx, mg, W_xp_cg[k28], Lv_xp_cg[k28], Rv_xp_cg[k28], ma_xp_cg[k28],
+                                    gsx_full, mg, W_xp_cg[k28], Lv_xp_cg[k28], Rv_xp_cg[k28], ma_xp_cg[k28],
                                 )
+                                if gsx_full is not None
+                                else 0.0
+                            )
+                            if cg_memo is not None:
+                                cg_memo[ckey] = (v_cg, v_odd, v_xp)
+                            vals[7], vals[8] = v_cg, v_odd
+                            if include_xperp_cg:
+                                vals[12] = v_xp
                     aux = []
                     if "Pctx" in pk_s and pk_s["Pctx"] is not None and pkey in pm_nl_m:
                         aux.append(pk_s["Pctx"][r1, pm_nl_m[pkey]] - pk_s["Pctx"][r2, pm_nl_m[pkey]])
@@ -1139,11 +1180,13 @@ def main() -> None:
         absent_twin_debiasers: Optional[Sequence[Tuple[LOOEMPairwiseSpecialistDebiaser, np.ndarray, List[int], np.ndarray]]] = None,
         sc_pair: float = 0.85,
         wh: float = 0.015,
+        force_numpy_ref_dp: bool = False,
+        recompute_all_partial_on_absent_twin: bool = False,
     ) -> np.ndarray:
         """
         Unified Pass-1 + Pass-2 + Analytical Clade Marginalizer.
         Supports BOTH standard `B_m(S) = 1` (`G_by_m_b3=None`) AND exact `B3` Subset-Marginalized
-        `2^18` Permanent DP (`G_by_m_b3 != None`), PLUS absent-twin single-row LOO-EM pair updates!
+        `2^18` Permanent DP (`G_by_m_b3 != None`), PLUS changed-group-only absent-twin single-row LOO-EM updates!
         """
         if len(Su_in) == 0:
             return Su_in.copy()
@@ -1154,26 +1197,32 @@ def main() -> None:
             pair_lu[(int(a), int(b))].append((k, float(gms_use[k])))
 
         def _perm_call(S_mat: np.ndarray, g_list: Sequence[Sequence[int]]) -> np.ndarray:
-            if G_by_m_b3 is not None:
-                return batched_exact_b3_subset_marginalized_permanent(
-                    S_mat, g_list, G_by_m=G_by_m_b3, tau=0.55, psi_scale=psi_scale_b3, dtype=np.float64
-                )
-            return batched_degree_length_permanent_marginals(S_mat, g_list, wlens_sp, tau_0=0.55, dtype=np.float32)
+            return batched_exact_b3_subset_marginalized_permanent(
+                S_mat,
+                g_list,
+                G_by_m=G_by_m_b3,
+                tau=0.55,
+                psi_scale=(psi_scale_b3 if G_by_m_b3 is not None else 0.0),
+                dtype=np.float64,
+                scale_singletons_by_tau=False,
+                force_numpy_ref=force_numpy_ref_dp,
+            )
 
         M_cur = _perm_call(Su_in, grps)
         Sw_all = np.asarray(Su_in, dtype=np.float64).copy()
 
-        # Absent-twin single-row LOO-EM pair hyperplane update on `2 <= |G| <= 17` (`0` overlap with co-occurring Pass-2!)
+        # Absent-twin single-row LOO-EM pair hyperplane update on `2 <= |G| <= 17` (`Codex 6.3 Step D`: recompute changed groups ONLY!)
         if absent_twin_debiasers and any(2 <= len(g) < C for g in grps):
             part_grps = [np.asarray(g, dtype=np.int64) for g in grps if 2 <= len(g) < C]
-            changed_part = False
+            changed_gids: set[int] = set()
             for deb_p, P_raw_norm, keep_cols, gm_k in absent_twin_debiasers:
                 if P_raw_norm is None or len(keep_cols) == 0:
                     continue
                 P_deb, kap = deb_p.compute_loo_debiased_signed_margins(P_raw_norm, grps, M_cur)
-                for idx in part_grps:
+                for pg_i, idx in enumerate(part_grps):
                     Mc = M_cur[idx]
                     Sn = Sw_all[idx]
+                    grp_dirty = False
                     for loc_j, orig_k in enumerate(keep_cols):
                         a, b = deb_p.pairs_[orig_k]
                         resp = Mc[:, a] + Mc[:, b]
@@ -1189,11 +1238,14 @@ def main() -> None:
                         dl = 0.22 * sc_pair * float(gm_k[loc_j]) * float(resp[r_loc]) * amb * float(kap[row_i]) * float(P_deb[row_i, orig_k])
                         Sn[r_loc, a] += dl
                         Sn[r_loc, b] -= dl
-                        changed_part = True
-                    Sw_all[idx] = Sn
-            if changed_part:
-                M_upd_p = _perm_call(Sw_all, part_grps)
-                for idx in part_grps:
+                        grp_dirty = True
+                    if grp_dirty:
+                        Sw_all[idx] = Sn
+                        changed_gids.add(pg_i)
+            if changed_gids:
+                target_grps = part_grps if recompute_all_partial_on_absent_twin else [part_grps[i] for i in sorted(changed_gids)]
+                M_upd_p = _perm_call(Sw_all, target_grps)
+                for idx in target_grps:
                     M_cur[idx] = M_upd_p[idx]
 
         if sc_pair > 0.0 and act_k:
@@ -1369,7 +1421,9 @@ def main() -> None:
                 miss_keys.append(key)
         if miss_loc:
             Sm_all = 0.5 * sv_ctx_legacy[glob_idx_s].astype(np.float64) + 0.5 * sv_set_legacy[glob_idx_s].astype(np.float64)
-            M_miss = batched_degree_length_permanent_marginals(Sm_all, miss_loc, wlens=None, tau_0=2.2, dtype=np.float32)
+            M_miss = batched_exact_b3_subset_marginalized_permanent(
+                Sm_all, miss_loc, G_by_m=None, tau=2.2, psi_scale=0.0, dtype=np.float64, scale_singletons_by_tau=True
+            )
             for ii_sorted, key in zip(miss_loc, miss_keys):
                 M_c = M_miss[ii_sorted].copy()
                 if len(key) == C and len(sv_perm_memo_legacy) < 2048:
@@ -1386,22 +1440,49 @@ def main() -> None:
             "text": [texts_all_2699[int(i)] for i in g_shuf],
         })
 
-    # Controlled Codex-P0-Clean Ablation Ladder (+ Legacy Prebaked Control for exact inflation accounting!)
-    model_names: Tuple[str, ...] = (
-        "M0_Legacy_WithPrebaked_Ref",
-        "M0_Clean_ZeroHiddenPeer_NaiveFWL",
-        "M1_Clean_Affine_LOO_EM_SubsetFWL_Only",
-        "M2_Clean_ExactB3_AffineOpenPool_Only",
-        "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB",
-        "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB",
-        "M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB",
-        "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3",
-    )
+    # Controlled Codex-P0-Clean Ablation Ladder (`Codex 6.3 Step G`: `dev` / `deploy` / `research` modes!)
+    if eval_mode == "dev":
+        model_names: Tuple[str, ...] = (
+            "M0_Clean_ZeroHiddenPeer_NaiveFWL",
+            "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB",
+            "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB",
+            "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3",
+        )
+    elif eval_mode == "deploy":
+        model_names = (
+            "M0_Clean_ZeroHiddenPeer_NaiveFWL",
+            "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB",
+            "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3",
+        )
+    else:
+        model_names = (
+            "M0_Legacy_WithPrebaked_Ref",
+            "M0_Clean_ZeroHiddenPeer_NaiveFWL",
+            "M1_Clean_Affine_LOO_EM_SubsetFWL_Only",
+            "M2_Clean_ExactB3_AffineOpenPool_Only",
+            "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB",
+            "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB",
+            "M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB",
+            "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3",
+        )
+    run_legacy = "M0_Legacy_WithPrebaked_Ref" in model_names
     prim_records: Dict[str, Dict[str, List[Dict[str, float]]]] = {
         m_n: {lay: [] for lay in KAGGLE_LAYOUTS} for m_n in model_names
     }
     conf_mats: Dict[str, Dict[str, np.ndarray]] = {
         m_n: {lay: np.zeros((C, C), dtype=np.int64) for lay in KAGGLE_LAYOUTS} for m_n in model_names
+    }
+    paired_m1_all558_controls: Dict[str, List[float]] = {
+        "C1_BERT_Raw_Ens_MAP": [],
+        "C2_BERT_Dedicated_DomAdapter_MAP": [],
+        "C3_Qwen4_Dedicated_DomAdapter_MAP": [],
+        "C4_StageM_Lean_Pointwise_Simplex_MAP": [],
+        "C5_StageM_Full_Pointwise_Simplex_MAP": [],
+        "C6_StageM_Full_Pointwise_BayesMacroCA": [],
+    }
+    live_dp_parity_checks: Dict[str, float] = {
+        "rot0_changed_group_fast_vs_numpy_ref_max_err": 0.0,
+        "rot0_shared_fwd_multi_psi_vs_numpy_ref_max_err": 0.0,
     }
 
     def score_and_log(
@@ -1417,12 +1498,15 @@ def main() -> None:
         sub_df = pd.DataFrame({"id": test_df["id"].tolist(), "model": [cls_list[int(c)] for c in preds]})
         if int(split_seed) < 25 and m_name == "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB":
             try:
+                import pyarrow  # noqa: F401
+                _has_pq = True
+            except ImportError:
+                _has_pq = False
+            if _has_pq:
                 pq_b = io.BytesIO()
                 sub_df.to_parquet(pq_b, index=False)
                 pq_b.seek(0)
                 sub_df = pd.read_parquet(pq_b)
-            except Exception:
-                pass
         validate_kaggle_submission(test_df, sub_df, cls_list)
         g_eval = np.array([id_to_gidx[str(x)] for x in sub_df["id"].tolist()], dtype=np.int64)
         y_true = y_all_2699[g_eval]
@@ -1503,17 +1587,20 @@ def main() -> None:
 
     dummy_safety = {"dummy_1row_passes": 0, "dummy_3rows_passes": 0, "singleton_no_false_merge_rotations": 0}
     rot_telemetry: List[Dict[str, Any]] = []
+    stage_timings_tot: Dict[str, float] = defaultdict(float)
+    reset_dp_telemetry()
 
     print(
-        "\n[Stage M 20-Rotation Codex-P0-Clean Breakthrough Benchmark] Exact B3 Subset Marginalization vs "
-        "Iterative LOO-EM-Subset-FWL across ALL 150 Prompts (2,699 Passages, 0 seed=42 leak)...",
+        f"\n[Stage M {len(rot20_splits)}-Rotation Codex-P0-Clean Breakthrough Benchmark (mode={eval_mode}, dp={DP_TELEMETRY['backend']})] "
+        "Exact B3 Subset Marginalization vs Aligned LOO-EM-Subset-FWL + Degree-Binned EB + Dedicated DomAdapters...",
         flush=True,
     )
     t_prim = time.time()
 
     for rot_i, (tr_r, va_r, te_r) in enumerate(rot20_splits):
-        ts_r = time.time()
-        r_seed = ROTATION_SEEDS[rot_i]
+        ts_r = time.perf_counter()
+        t_mark = ts_r
+        r_seed = active_rot_seeds[rot_i]
         assert not (set(p_all_2699[tr_r].tolist()) & set(p_all_2699[va_r].tolist()))
         assert not (set(p_all_2699[tr_r].tolist()) & set(p_all_2699[te_r].tolist()))
         assert not (set(p_all_2699[va_r].tolist()) & set(p_all_2699[te_r].tolist()))
@@ -1528,24 +1615,39 @@ def main() -> None:
         gv_m_tr = float(np.mean(gv_tr))
 
         # ---------------------------------------------------------------------
-        # Step A: Fit Detrenders, Normalizers & Affine LOO-EM/B3 Debiasers strictly on `tr_r`
+        # Step A: Fit Detrenders, Dedicated `bert_dom_oof`/`qwen4_dom_oof` Adapters, Normalizers & Affine Debiasers on `tr_r`
         # ---------------------------------------------------------------------
         ind_tr, Lr_ind_tr, Wb_ind = detrend_fit(sv_ind_2699[tr_r], Bw_2699[tr_r], grps_tr)
+        ind_all_dt = detrend_apply(sv_ind_2699, Bw_2699, Wb_ind)[0]
         xp_tr, Lr_xp_tr, Wb_xp = detrend_fit(S_xp_openpool_2699[tr_r], Bw_2699[tr_r], grps_tr)
         mu_f_st, sd_f_st, W_lda_st = fit_fold_within_structural_lda(F_struct152_2699[tr_r].astype(np.float64), y_tr, grps_tr, C)
         raw_st_tr = apply_fold_within_structural_lda(F_struct152_2699[tr_r].astype(np.float64), mu_f_st, sd_f_st, W_lda_st)
 
+        # `Codex 2.2` Dedicated Pointwise Domain-Adapted Experts (`qwen4_dom_oof` & `bert_dom_oof`, strictly cross-fitted on `tr_r`!)
+        qwen4_dom_pack = fit_fold_whitened_domain_adapter(Z640_2699, ind_all_dt, tr_r, y_tr, p_tr, n_classes=C, n_oof_splits=5)
+        bert_dom_pack: Optional[Dict[str, Any]] = None
+
         Wb_extra: Dict[str, np.ndarray] = {}
         extra_tr_dt: Dict[str, np.ndarray] = {}
+        extra_tr_dt["qwen4_dom"] = qwen4_dom_pack["S_dom_tr_oof"]
         if has_sk_reader and S_sk_reader_ens_2699 is not None:
             extra_tr_dt["skr"], _, Wb_extra["skr"] = detrend_fit(S_sk_reader_ens_2699[tr_r], Bw_2699[tr_r])
+            if Z_white_reader_2699 is not None:
+                skr_all_dt = detrend_apply(S_sk_reader_ens_2699, Bw_2699, Wb_extra["skr"])[0]
+                bert_dom_pack = fit_fold_whitened_domain_adapter(Z_white_reader_2699, skr_all_dt, tr_r, y_tr, p_tr, n_classes=C, n_oof_splits=5)
+                extra_tr_dt["bert_dom"] = bert_dom_pack["S_dom_tr_oof"]
             if S_sk_reader_plda_2699 is not None:
                 extra_tr_dt["skr_plda"], _, Wb_extra["skr_plda"] = detrend_fit(S_sk_reader_plda_2699[tr_r], Bw_2699[tr_r])
         if has_sl_h100 and S_sl_h100_2699 is not None:
             extra_tr_dt["slh"], _, Wb_extra["slh"] = detrend_fit(S_sl_h100_2699[tr_r], Bw_2699[tr_r])
+        ep_dom_packs: Dict[str, Dict[str, Any]] = {}
         for ep in extra_openpool_packs:
             tg = ep["tag"]
             extra_tr_dt[tg], _, Wb_extra[tg] = detrend_fit(ep["logits_ens"][tr_r], Bw_2699[tr_r])
+            if ep["Z_white"] is not None:
+                ep_all_dt = detrend_apply(ep["logits_ens"], Bw_2699, Wb_extra[tg])[0]
+                ep_dom_packs[tg] = fit_fold_whitened_domain_adapter(ep["Z_white"], ep_all_dt, tr_r, y_tr, p_tr, n_classes=C, n_oof_splits=5)
+                extra_tr_dt[f"{tg}_dom"] = ep_dom_packs[tg]["S_dom_tr_oof"]
             if ep["logits_plda"] is not None:
                 extra_tr_dt[f"{tg}_plda"], _, Wb_extra[f"{tg}_plda"] = detrend_fit(ep["logits_plda"][tr_r], Bw_2699[tr_r])
 
@@ -1657,13 +1759,17 @@ def main() -> None:
                     b_lg.append(pt_m[tag_e])
             return np.stack(b_sh, axis=0), np.stack(b_lg, axis=0)
 
-        Zsh_leg_tr, Zlg_leg_tr = _assemble_legacy_stacks(
-            pt_tr_map, w_tr_norm, soff_sh_leg_tr, soff_all_leg_tr, soff_lg_leg_tr, snl_leg_tr, sbil_leg_tr, gv_tr
-        )
-        opt_leg = TwoRegimeSwapCalibratedOptimizer(names_leg, within_leg, lam_l2=0.25, theta_bound=0.45).fit(
-            Zsh_leg_tr, Zlg_leg_tr, wl_tr, y_tr, p_tr, cls_list, w0_sh_leg, w0_lg_leg, reg_leg
-        )
-        S_tr_leg = opt_leg.predict_logits(Zsh_leg_tr, Zlg_leg_tr, wl_tr)
+        if run_legacy:
+            Zsh_leg_tr, Zlg_leg_tr = _assemble_legacy_stacks(
+                pt_tr_map, w_tr_norm, soff_sh_leg_tr, soff_all_leg_tr, soff_lg_leg_tr, snl_leg_tr, sbil_leg_tr, gv_tr
+            )
+            opt_leg: Optional[TwoRegimeSwapCalibratedOptimizer] = TwoRegimeSwapCalibratedOptimizer(names_leg, within_leg, lam_l2=0.25, theta_bound=0.45).fit(
+                Zsh_leg_tr, Zlg_leg_tr, wl_tr, y_tr, p_tr, cls_list, w0_sh_leg, w0_lg_leg, reg_leg
+            )
+            S_tr_leg = opt_leg.predict_logits(Zsh_leg_tr, Zlg_leg_tr, wl_tr)
+        else:
+            opt_leg = None
+            S_tr_leg = np.zeros((len(tr_r), C), dtype=np.float64)
 
         Zsh_cln_f_tr, Zlg_cln_f_tr = _assemble_clean_stacks(pt_tr_map, w_tr_norm, gv_tr, is_lean=False)
         opt_cln_f = TwoRegimeSwapCalibratedOptimizer(names_cln_f, within_cln_f, lam_l2=0.25, theta_bound=0.45).fit(
@@ -1677,20 +1783,23 @@ def main() -> None:
         )
         S_tr_cln_l = opt_cln_l.predict_logits(Zsh_cln_l_tr, Zlg_cln_l_tr, wl_tr)
 
-        # Open-Pool Pointwise Simplex (`S_op_sing`) strictly on `tr_r`!
+        # Zero-Capable Open-Pool + Dedicated Domain-Adapter Pointwise Simplex (`S_op_sing`) strictly on `tr_r`!
         pt_keys_f = ["ind", "xp"] + [k for k in sorted(extra_tr_dt.keys())]
         pt_keys_l = ["ind"] + [k for k in sorted(extra_tr_dt.keys())]
-        w_op_sing_f, b_op_sing_f = fit_tr_oof_simplex_blender([pt_tr_map[k] for k in pt_keys_f], y_tr, lam_l2=0.05)
-        L_op_sing_tr_f = b_op_sing_f * sum(w_op_sing_f[i] * pt_tr_map[k] for i, k in enumerate(pt_keys_f))
+        w_op_sing_f, b_op_sing_f = fit_tr_oof_simplex_blender([pt_tr_map[k] for k in pt_keys_f], y_tr, lam_l2=0.04)
+        L_op_sing_tr_f = b_op_sing_f * sum(w_op_sing_f[i] * pt_tr_map[k] for i, k in enumerate(pt_keys_f) if float(w_op_sing_f[i]) > 0.0)
         M0_tr_op_f = softmax(L_op_sing_tr_f, axis=1)
 
-        w_op_sing_l, b_op_sing_l = fit_tr_oof_simplex_blender([pt_tr_map[k] for k in pt_keys_l], y_tr, lam_l2=0.05)
-        L_op_sing_tr_l = b_op_sing_l * sum(w_op_sing_l[i] * pt_tr_map[k] for i, k in enumerate(pt_keys_l))
+        w_op_sing_l, b_op_sing_l = fit_tr_oof_simplex_blender([pt_tr_map[k] for k in pt_keys_l], y_tr, lam_l2=0.04)
+        L_op_sing_tr_l = b_op_sing_l * sum(w_op_sing_l[i] * pt_tr_map[k] for i, k in enumerate(pt_keys_l) if float(w_op_sing_l[i]) > 0.0)
         M0_tr_op_l = softmax(L_op_sing_tr_l, axis=1)
+        stage_timings_tot["step_a_prep_and_swap_sec"] += time.perf_counter() - t_mark
+        t_mark = time.perf_counter()
 
         # ---------------------------------------------------------------------
         # Step B: Fit Active-Fold `tr_r` Multi-Modal `ExactTwoFactorLOOEMModel`
-        #         across ALL 100%-RAW passage-independent modalities (`0` `va_r/te_r` touch!)
+        #         + Degree-Binned (`|G|=1`, `2..6`, `7..12`, `>=13`) Zero-Capable Stacker
+        #         + 2,699-Row Rotation Projection Cache (`Codex M3.3 & 6.3 Step E`)
         # ---------------------------------------------------------------------
         eb_specs_common: List[Tuple[str, np.ndarray, float]] = [
             ("Z640", Z640_2699, 0.22),
@@ -1713,14 +1822,17 @@ def main() -> None:
         })
 
         eb_models_common: Dict[str, ExactTwoFactorLOOEMModel] = {}
-        eb_oof_s_common: Dict[str, np.ndarray] = {}
-        eb_oof_g_common: Dict[str, np.ndarray] = {}
-        for m_tag, X_full_arr, _ in eb_specs_common:
-            m_eb = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18)
-            _, o_s, o_g = m_eb.fit_with_oof(X_full_arr[tr_r], y_tr, p_tr, n_oof_splits=5, M_post_oof=M0_tr_op_l)
-            eb_models_common[m_tag] = m_eb
-            eb_oof_s_common[m_tag] = o_s
-            eb_oof_g_common[m_tag] = o_g
+        eb_eval_caches: Dict[str, Dict[str, Any]] = {}
+
+        def _fit_one_eb(spec_item: Tuple[str, np.ndarray, np.ndarray]) -> Tuple[str, ExactTwoFactorLOOEMModel, Dict[str, Any]]:
+            tag_m, X_full_m, M_oof_m = spec_item
+            m_obj = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18)
+            m_obj.fit_with_oof(X_full_m[tr_r], y_tr, p_tr, n_oof_splits=5, M_post_oof=M_oof_m)
+            ev_c = m_obj.precompute_eval_cache(X_full_m)
+            # Release dense `(D, D)` Cholesky factor now that all `2,699` rows are projected into `ev_c` (`-15 MB` RAM!)
+            m_obj.L_E_ = None
+            m_obj._pack_full_["L_E"] = None
+            return tag_m, m_obj, ev_c
 
         eb_specs_full_extra: List[Tuple[str, np.ndarray, float]] = [
             ("P_highD_full", P_highD_full_2699, 0.16),
@@ -1728,52 +1840,59 @@ def main() -> None:
             ("Z_frontier144", Z_frontier144_2699, 0.14),
             ("JointCrossModal_full", X_joint_full_2699, 0.26),
         ]
-        eb_models_full: Dict[str, ExactTwoFactorLOOEMModel] = dict(eb_models_common)
-        eb_oof_s_f_list = [eb_oof_s_common[t] for t, _, _ in eb_specs_common]
-        eb_oof_g_f_list = [eb_oof_g_common[t] for t, _, _ in eb_specs_common]
-        eb_priors_f = [pr for _, _, pr in eb_specs_common]
-        eb_order_full = [t for t, _, _ in eb_specs_common]
-        for m_tag, X_full_arr, pr_w in eb_specs_full_extra:
-            m_eb = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18)
-            _, o_s, o_g = m_eb.fit_with_oof(X_full_arr[tr_r], y_tr, p_tr, n_oof_splits=5, M_post_oof=M0_tr_op_f)
-            eb_models_full[m_tag] = m_eb
-            eb_oof_s_f_list.append(o_s)
-            eb_oof_g_f_list.append(o_g)
-            eb_priors_f.append(pr_w)
-            eb_order_full.append(m_tag)
-
-        w_eb_sing_f, b_eb_sing_f = fit_tr_oof_simplex_blender(eb_oof_s_f_list, y_tr, prior_weights=eb_priors_f, lam_l2=0.08)
-        w_eb_grp_f, b_eb_grp_f = fit_tr_oof_simplex_blender(eb_oof_g_f_list, y_tr, prior_weights=eb_priors_f, lam_l2=0.08)
-        L_eb_sing_tr_oof_f = b_eb_sing_f * sum(w_eb_sing_f[i] * eb_oof_s_f_list[i] for i in range(len(eb_order_full)))
-        L_eb_grp_tr_oof_f = b_eb_grp_f * sum(w_eb_grp_f[i] * eb_oof_g_f_list[i] for i in range(len(eb_order_full)))
-
         eb_specs_lean_extra: List[Tuple[str, np.ndarray, float]] = [
             ("P_highD_lean", P_highD_lean_2699, 0.20),
             ("JointCrossModal_lean", X_joint_lean_2699, 0.30),
         ]
+
+        from concurrent.futures import ThreadPoolExecutor as _EBThreadPool
+
+        all_eb_jobs: List[Tuple[str, np.ndarray, np.ndarray]] = (
+            [(t, arr, M0_tr_op_l) for t, arr, _ in eb_specs_common]
+            + [(t, arr, M0_tr_op_f) for t, arr, _ in eb_specs_full_extra]
+            + [(t, arr, M0_tr_op_l) for t, arr, _ in eb_specs_lean_extra]
+        )
+        with _EBThreadPool(max_workers=2) as eb_pool:
+            eb_res_map = {t_o: (m_o, c_o) for t_o, m_o, c_o in eb_pool.map(_fit_one_eb, all_eb_jobs)}
+
+        for m_tag, _, _ in eb_specs_common:
+            eb_models_common[m_tag], eb_eval_caches[m_tag] = eb_res_map[m_tag]
+
+        eb_models_full: Dict[str, ExactTwoFactorLOOEMModel] = dict(eb_models_common)
+        eb_priors_f = [pr for _, _, pr in eb_specs_common]
+        eb_order_full = [t for t, _, _ in eb_specs_common]
+        for m_tag, _, pr_w in eb_specs_full_extra:
+            eb_models_full[m_tag], eb_eval_caches[m_tag] = eb_res_map[m_tag]
+            eb_priors_f.append(pr_w)
+            eb_order_full.append(m_tag)
+
+        eb_stack_full = fit_degree_binned_eb_stacker(eb_models_full, eb_order_full, y_tr, prior_weights=eb_priors_f)
+        w_eb_sing_f, _ = eb_stack_full["weights"]["m1"]
+        w_eb_grp_f, _ = eb_stack_full["weights"]["m13_18"]
+        L_eb_sing_tr_oof_f = eb_stack_full["oof_blended"]["m1"]
+        L_eb_grp_tr_oof_f = eb_stack_full["oof_blended"]["m13_18"]
+
         eb_models_lean: Dict[str, ExactTwoFactorLOOEMModel] = dict(eb_models_common)
-        eb_oof_s_l_list = [eb_oof_s_common[t] for t, _, _ in eb_specs_common]
-        eb_oof_g_l_list = [eb_oof_g_common[t] for t, _, _ in eb_specs_common]
         eb_priors_l = [pr for _, _, pr in eb_specs_common]
         eb_order_lean = [t for t, _, _ in eb_specs_common]
-        for m_tag, X_full_arr, pr_w in eb_specs_lean_extra:
-            m_eb = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18)
-            _, o_s, o_g = m_eb.fit_with_oof(X_full_arr[tr_r], y_tr, p_tr, n_oof_splits=5, M_post_oof=M0_tr_op_l)
-            eb_models_lean[m_tag] = m_eb
-            eb_oof_s_l_list.append(o_s)
-            eb_oof_g_l_list.append(o_g)
+        for m_tag, _, pr_w in eb_specs_lean_extra:
+            eb_models_lean[m_tag], eb_eval_caches[m_tag] = eb_res_map[m_tag]
             eb_priors_l.append(pr_w)
             eb_order_lean.append(m_tag)
+        del eb_res_map
 
-        w_eb_sing_l, b_eb_sing_l = fit_tr_oof_simplex_blender(eb_oof_s_l_list, y_tr, prior_weights=eb_priors_l, lam_l2=0.08)
-        w_eb_grp_l, b_eb_grp_l = fit_tr_oof_simplex_blender(eb_oof_g_l_list, y_tr, prior_weights=eb_priors_l, lam_l2=0.08)
-        L_eb_sing_tr_oof_l = b_eb_sing_l * sum(w_eb_sing_l[i] * eb_oof_s_l_list[i] for i in range(len(eb_order_lean)))
-        L_eb_grp_tr_oof_l = b_eb_grp_l * sum(w_eb_grp_l[i] * eb_oof_g_l_list[i] for i in range(len(eb_order_lean)))
+        eb_stack_lean = fit_degree_binned_eb_stacker(eb_models_lean, eb_order_lean, y_tr, prior_weights=eb_priors_l)
+        w_eb_sing_l, _ = eb_stack_lean["weights"]["m1"]
+        w_eb_grp_l, _ = eb_stack_lean["weights"]["m13_18"]
+        L_eb_sing_tr_oof_l = eb_stack_lean["oof_blended"]["m1"]
+        L_eb_grp_tr_oof_l = eb_stack_lean["oof_blended"]["m13_18"]
 
-        g_sing_oof_f = _fit_1d_blend_gamma(L_op_sing_tr_f, L_eb_sing_tr_oof_f, y_tr, gamma_prior=0.45, lam_prior=0.01)
+        g_sing_oof_f = _fit_1d_blend_gamma(L_op_sing_tr_f, L_eb_sing_tr_oof_f, y_tr, gamma_prior=0.35, lam_prior=0.01)
         g_grp_oof_f = _fit_1d_blend_gamma(S_tr_cln_f / 0.55, L_eb_grp_tr_oof_f, y_tr, gamma_prior=0.40, lam_prior=0.01)
-        g_sing_oof_l = _fit_1d_blend_gamma(L_op_sing_tr_l, L_eb_sing_tr_oof_l, y_tr, gamma_prior=0.50, lam_prior=0.01)
+        g_sing_oof_l = _fit_1d_blend_gamma(L_op_sing_tr_l, L_eb_sing_tr_oof_l, y_tr, gamma_prior=0.35, lam_prior=0.01)
         g_grp_oof_l = _fit_1d_blend_gamma(S_tr_cln_l / 0.55, L_eb_grp_tr_oof_l, y_tr, gamma_prior=0.45, lam_prior=0.01)
+        stage_timings_tot["step_b_eb_fit_and_cache_sec"] += time.perf_counter() - t_mark
+        t_mark = time.perf_counter()
 
         # ---------------------------------------------------------------------
         # Step C: Pairwise Banks, Absent-Twin LOO-EM Debiasers & Clean vs Legacy Hodge CRFs
@@ -1845,7 +1964,7 @@ def main() -> None:
                     specs_out.append((tag_s, keep, [cand_p[i] for i in keep], gm_k))
             return specs_out
 
-        pair_specs_leg = _cal_pairs_openpool(S_tr_leg, include_frontier=True, include_pctx_legacy=True)
+        pair_specs_leg = _cal_pairs_openpool(S_tr_leg, include_frontier=True, include_pctx_legacy=True) if run_legacy else []
         pair_specs_cln_f = _cal_pairs_openpool(S_tr_cln_f, include_frontier=True, include_pctx_legacy=False)
         pair_specs_cln_l = _cal_pairs_openpool(S_tr_cln_l, include_frontier=False, include_pctx_legacy=False)
 
@@ -1855,10 +1974,14 @@ def main() -> None:
             gam_sl_ce_f = calibrate_pair_edge_gammas_generic(S_tr_cln_f, y_tr, grps_tr, tr_r, sl_edge_lookup.pairs_28, sl_edge_lookup.score_global_pair)
             gam_sl_ce_l = calibrate_pair_edge_gammas_generic(S_tr_cln_l, y_tr, grps_tr, tr_r, sl_edge_lookup.pairs_28, sl_edge_lookup.score_global_pair)
 
-        th_leg = _build_and_fit_hodge(
-            {"glob_idx": tr_r, "Sa": S_tr_leg, "ll": snl_leg_tr, "q8k": w_tr_norm["q8_wa"], "gmk": w_tr_norm["gm_wa"],
-             "swa": soff_all_leg_tr, "svc": svc_leg_tr, "svs": svs_leg_tr, "Pt25": Pt25_tr, "Pfr": Pfr_tr, "Pctx": Pctx_leg_tr, "Lr": Lr_tr_full},
-            grps_tr, y_tr, mask_legacy_full, include_xperp_cg=True,
+        th_leg = (
+            _build_and_fit_hodge(
+                {"glob_idx": tr_r, "Sa": S_tr_leg, "ll": snl_leg_tr, "q8k": w_tr_norm["q8_wa"], "gmk": w_tr_norm["gm_wa"],
+                 "swa": soff_all_leg_tr, "svc": svc_leg_tr, "svs": svs_leg_tr, "Pt25": Pt25_tr, "Pfr": Pfr_tr, "Pctx": Pctx_leg_tr, "Lr": Lr_tr_full},
+                grps_tr, y_tr, mask_legacy_full, include_xperp_cg=True,
+            )
+            if run_legacy
+            else np.zeros(len(penalty_h), dtype=np.float64)
         )
         th_cln_f = _build_and_fit_hodge(
             {"glob_idx": tr_r, "Sa": S_tr_cln_f, "ll": None, "q8k": w_tr_norm["q8_wa"], "gmk": w_tr_norm["gm_wa"],
@@ -1870,6 +1993,8 @@ def main() -> None:
              "swa": w_tr_norm["sw_all"], "svc": None, "svs": None, "Pt25": Pt25_tr, "Pfr": None, "Pctx": None, "Lr": Lr_tr_lean},
             grps_tr, y_tr, mask_clean_lean, include_xperp_cg=False,
         )
+        stage_timings_tot["step_c_pairs_and_hodge_fit_sec"] += time.perf_counter() - t_mark
+        t_mark = time.perf_counter()
 
         # ---------------------------------------------------------------------
         # Step D: Blind Shuffled Batch Extractor & Exact `B3` / `LOO-EM` Inference Primitives
@@ -1888,9 +2013,12 @@ def main() -> None:
             pt_t_map: Dict[str, np.ndarray] = {
                 "ind": norm_r.transform_pointwise_stream("ind", ind_t_dt),
                 "xp": norm_r.transform_pointwise_stream("xp", xp_t_dt),
+                "qwen4_dom": norm_r.transform_pointwise_stream("qwen4_dom", qwen4_dom_pack["S_dom_all_eval"][g_idx]),
             }
             if "skr" in Wb_extra and S_sk_reader_ens_2699 is not None:
                 pt_t_map["skr"] = norm_r.transform_pointwise_stream("skr", detrend_apply(S_sk_reader_ens_2699[g_idx], Bw_t, Wb_extra["skr"])[0])
+            if bert_dom_pack is not None:
+                pt_t_map["bert_dom"] = norm_r.transform_pointwise_stream("bert_dom", bert_dom_pack["S_dom_all_eval"][g_idx])
             if "skr_plda" in Wb_extra and S_sk_reader_plda_2699 is not None:
                 pt_t_map["skr_plda"] = norm_r.transform_pointwise_stream("skr_plda", detrend_apply(S_sk_reader_plda_2699[g_idx], Bw_t, Wb_extra["skr_plda"])[0])
             if "slh" in Wb_extra and S_sl_h100_2699 is not None:
@@ -1898,6 +2026,8 @@ def main() -> None:
             for ep in extra_openpool_packs:
                 tg = ep["tag"]
                 pt_t_map[tg] = norm_r.transform_pointwise_stream(tg, detrend_apply(ep["logits_ens"][g_idx], Bw_t, Wb_extra[tg])[0])
+                if tg in ep_dom_packs:
+                    pt_t_map[f"{tg}_dom"] = norm_r.transform_pointwise_stream(f"{tg}_dom", ep_dom_packs[tg]["S_dom_all_eval"][g_idx])
                 if f"{tg}_plda" in Wb_extra and ep["logits_plda"] is not None:
                     pt_t_map[f"{tg}_plda"] = norm_r.transform_pointwise_stream(f"{tg}_plda", detrend_apply(ep["logits_plda"][g_idx], Bw_t, Wb_extra[f"{tg}_plda"])[0])
 
@@ -1911,23 +2041,29 @@ def main() -> None:
             w_naive_t = {k_w: norm_r.transform_group_centered_stream(k_w, arr_w, grps_t) for k_w, arr_w in raw_w_t.items()}
             Zsh_cln_f_t, Zlg_cln_f_t = _assemble_clean_stacks(pt_t_map, w_naive_t, gv_t, is_lean=False)
 
-            soff_sh_leg_t = norm_r.transform_group_centered_stream("soff_sh_leg", raw_soff_sh_2699[g_idx], grps_t)
-            soff_all_leg_t = norm_r.transform_group_centered_stream("soff_all_leg", raw_soff_all_2699[g_idx], grps_t)
-            soff_lg_leg_t = norm_r.transform_group_centered_stream("soff_lg_leg", raw_soff_lg_2699[g_idx], grps_t)
-            snl_leg_t = norm_r.transform_group_centered_stream("snl_leg", raw_snl_legacy[g_idx], grps_t)
-            sbil_leg_t = norm_r.transform_group_centered_stream("sbil_leg", raw_sbil_legacy[g_idx], grps_t)
-            Zsh_leg_t, Zlg_leg_t = _assemble_legacy_stacks(
-                pt_t_map, w_naive_t, soff_sh_leg_t, soff_all_leg_t, soff_lg_leg_t, snl_leg_t, sbil_leg_t, gv_t
-            )
+            if run_legacy:
+                soff_sh_leg_t = norm_r.transform_group_centered_stream("soff_sh_leg", raw_soff_sh_2699[g_idx], grps_t)
+                soff_all_leg_t = norm_r.transform_group_centered_stream("soff_all_leg", raw_soff_all_2699[g_idx], grps_t)
+                soff_lg_leg_t = norm_r.transform_group_centered_stream("soff_lg_leg", raw_soff_lg_2699[g_idx], grps_t)
+                snl_leg_t = norm_r.transform_group_centered_stream("snl_leg", raw_snl_legacy[g_idx], grps_t)
+                sbil_leg_t = norm_r.transform_group_centered_stream("sbil_leg", raw_sbil_legacy[g_idx], grps_t)
+                Zsh_leg_t, Zlg_leg_t = _assemble_legacy_stacks(
+                    pt_t_map, w_naive_t, soff_sh_leg_t, soff_all_leg_t, soff_lg_leg_t, snl_leg_t, sbil_leg_t, gv_t
+                )
+                svc_leg_t = norm_r.transform_pointwise_stream("svc_leg", sv_ctx_legacy[g_idx])
+                svs_leg_t = norm_r.transform_pointwise_stream("svs_leg", sv_set_legacy[g_idx])
+                M_sv_leg_t = get_sv_marginals_legacy_only(g_idx, grps_t)
+                Pctx_leg_t = _group_center_pairs(P_ctx_legacy[g_idx].astype(np.float64), grps_t) / sd_pctx_leg
+            else:
+                Zsh_leg_t = Zlg_leg_t = snl_leg_t = soff_all_leg_t = svc_leg_t = svs_leg_t = M_sv_leg_t = Pctx_leg_t = None
 
-            L_op_sing_f = b_op_sing_f * sum(w_op_sing_f[i] * pt_t_map[k] for i, k in enumerate(pt_keys_f))
-            L_op_sing_f -= np.mean(L_op_sing_f, axis=-1, keepdims=True)
-            L_op_sing_l = b_op_sing_l * sum(w_op_sing_l[i] * pt_t_map[k] for i, k in enumerate(pt_keys_l))
-            L_op_sing_l -= np.mean(L_op_sing_l, axis=-1, keepdims=True)
+            L_op_sing_f = b_op_sing_f * sum(w_op_sing_f[i] * pt_t_map[k] for i, k in enumerate(pt_keys_f) if float(w_op_sing_f[i]) > 0.0)
+            L_op_sing_f = np.asarray(L_op_sing_f, dtype=np.float64) - np.mean(L_op_sing_f, axis=-1, keepdims=True)
+            L_op_sing_l = b_op_sing_l * sum(w_op_sing_l[i] * pt_t_map[k] for i, k in enumerate(pt_keys_l) if float(w_op_sing_l[i]) > 0.0)
+            L_op_sing_l = np.asarray(L_op_sing_l, dtype=np.float64) - np.mean(L_op_sing_l, axis=-1, keepdims=True)
 
             Pt25_raw_norm = P_t25_2699[g_idx].astype(np.float64) / sd_pt25
             Pt25_t = _group_center_pairs(P_t25_2699[g_idx].astype(np.float64), grps_t) / sd_pt25
-            Pctx_leg_t = _group_center_pairs(P_ctx_legacy[g_idx].astype(np.float64), grps_t) / sd_pctx_leg
             Pfr_raw_norm = (0.5 * (Pq8_h1_2699[g_idx].astype(np.float64) / sd_pq8) + 0.5 * (Pgm_h1_2699[g_idx].astype(np.float64) / sd_pgm)) / sd_pfr
             Pfr_t = _group_center_pairs(Pfr_raw_norm * sd_pfr, grps_t) / sd_pfr
             Psk_raw_norm = (P_sk_reader28_2699[g_idx].astype(np.float64) / sd_psk) if (P_sk_reader28_2699 is not None and sd_psk is not None) else None
@@ -1949,9 +2085,7 @@ def main() -> None:
                 "pt_map": pt_t_map, "raw_w": raw_w_t, "w_naive": w_naive_t,
                 "Zsh_cln_f": Zsh_cln_f_t, "Zlg_cln_f": Zlg_cln_f_t,
                 "Zsh_leg": Zsh_leg_t, "Zlg_leg": Zlg_leg_t, "snl_leg": snl_leg_t, "soff_all_leg": soff_all_leg_t,
-                "svc_leg": norm_r.transform_pointwise_stream("svc_leg", sv_ctx_legacy[g_idx]),
-                "svs_leg": norm_r.transform_pointwise_stream("svs_leg", sv_set_legacy[g_idx]),
-                "M_sv_leg": get_sv_marginals_legacy_only(g_idx, grps_t),
+                "svc_leg": svc_leg_t, "svs_leg": svs_leg_t, "M_sv_leg": M_sv_leg_t,
                 "L_op_sing_f": L_op_sing_f, "L_op_sing_l": L_op_sing_l,
                 "Lr_full": norm_r.transform_pointwise_stream("Lr_full", 0.70 * Lr_ind_t + 0.30 * Lr_xp_t),
                 "Lr_lean": norm_r.transform_pointwise_stream("Lr_lean", Lr_ind_t),
@@ -1961,7 +2095,21 @@ def main() -> None:
                 "Psk": Psk_t, "Psk_raw": Psk_raw_norm,
                 "Psl": Psl_t, "Psl_raw": Psl_raw_norm,
                 "extra_p": extra_p_t,
+                "cg_memo": {},
             }
+
+        def _predict_eb_sing_cached(g_idx: np.ndarray, is_lean: bool) -> np.ndarray:
+            """O(1) slice from precomputed 2,699-row singleton cache (`0` redundant Cholesky/GEMM calls!)."""
+            order_l = eb_order_lean if is_lean else eb_order_full
+            st_pack = eb_stack_lean if is_lean else eb_stack_full
+            ws, bs = st_pack["weights"]["m1"]
+            L_s = np.zeros((len(g_idx), C), dtype=np.float64)
+            for k_i, m_tag in enumerate(order_l):
+                if float(ws[k_i]) > 0.0:
+                    L_s += float(ws[k_i]) * eb_eval_caches[m_tag]["S_sing_cal"][g_idx]
+            L_s *= float(bs)
+            L_s -= np.mean(L_s, axis=-1, keepdims=True)
+            return L_s
 
         def _predict_eb_looem(
             g_idx: np.ndarray,
@@ -1969,30 +2117,53 @@ def main() -> None:
             M_post: Optional[np.ndarray],
             is_lean: bool,
             beta_attn: float = 0.0,
+            compute_sing: bool = True,
         ) -> Tuple[np.ndarray, np.ndarray]:
             models_d = eb_models_lean if is_lean else eb_models_full
             order_l = eb_order_lean if is_lean else eb_order_full
-            ws = w_eb_sing_l if is_lean else w_eb_sing_f
-            bs = b_eb_sing_l if is_lean else b_eb_sing_f
-            wg = w_eb_grp_l if is_lean else w_eb_grp_f
-            bg = b_eb_grp_l if is_lean else b_eb_grp_f
+            st_pack = eb_stack_lean if is_lean else eb_stack_full
+            w_bins = st_pack["weights"]
 
-            sing_grps = [[i] for i in range(len(g_idx))]
+            L_s = _predict_eb_sing_cached(g_idx, is_lean) if compute_sing else np.zeros((len(g_idx), C), dtype=np.float64)
             has_multi = any(len(g) >= 2 for g in grps)
-            L_s = np.zeros((len(g_idx), C), dtype=np.float64)
+            if not has_multi:
+                return L_s, (L_s.copy() if compute_sing else _predict_eb_sing_cached(g_idx, is_lean))
+
+            # Score each active modality once via `eval_cache`, then combine with exact degree-binned `(w_bin, beta_bin)`!
+            active_k = [
+                k_i for k_i in range(len(order_l))
+                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_18"))
+            ]
+            mod_preds: Dict[int, np.ndarray] = {}
+            for k_i in active_k:
+                m_tag = order_l[k_i]
+                mod_preds[k_i] = models_d[m_tag].predict_logits(
+                    None, grps, M_post=M_post, use_qda=True,
+                    beta_attn_override=beta_attn, eval_cache=eb_eval_caches[m_tag], g_idx=g_idx,
+                )
+
             L_g = np.zeros((len(g_idx), C), dtype=np.float64)
-            for k_i, m_tag in enumerate(order_l):
-                X_sub = eb_arr_map[m_tag][g_idx]
-                L_s += ws[k_i] * models_d[m_tag].predict_logits(X_sub, sing_grps, M_post=None, use_qda=False, beta_attn_override=0.0)
-                if has_multi:
-                    L_g += wg[k_i] * models_d[m_tag].predict_logits(X_sub, grps, M_post=M_post, use_qda=True, beta_attn_override=beta_attn)
-            L_s *= bs
-            L_s -= np.mean(L_s, axis=-1, keepdims=True)
-            if has_multi:
-                L_g *= bg
-                L_g -= np.mean(L_g, axis=-1, keepdims=True)
-            else:
-                L_g = L_s.copy()
+            by_bin: Dict[str, List[np.ndarray]] = defaultdict(list)
+            sing_loc: List[int] = []
+            for g in grps:
+                m = len(g)
+                if m == 1:
+                    sing_loc.append(int(g[0]))
+                elif m >= 2:
+                    by_bin[degree_bin_key(m)].append(np.asarray(g, dtype=np.int64))
+            if sing_loc:
+                si = np.asarray(sing_loc, dtype=np.int64)
+                L_g[si] = L_s[si] if compute_sing else _predict_eb_sing_cached(g_idx[si], is_lean)
+            for b_key, idx_list in by_bin.items():
+                rows_b = np.concatenate(idx_list)
+                wb, bb = w_bins[b_key]
+                acc_b = np.zeros((len(rows_b), C), dtype=np.float64)
+                for k_i in active_k:
+                    if float(wb[k_i]) > 0.0:
+                        acc_b += float(wb[k_i]) * mod_preds[k_i][rows_b]
+                acc_b *= float(bb)
+                acc_b -= np.mean(acc_b, axis=-1, keepdims=True)
+                L_g[rows_b] = acc_b
             return L_s, L_g
 
         def _predict_eb_exact_b3(
@@ -2000,22 +2171,64 @@ def main() -> None:
             grps: Sequence[Sequence[int]],
             is_lean: bool,
         ) -> Tuple[np.ndarray, Dict[int, np.ndarray]]:
-            """Computes exact multi-modal `B3` folded unary `U_eb` AND unified `18x18` Gram dict `G_eb_by_m` (`tau = 1.0` units)."""
+            """
+            Computes exact degree-binned multi-modal `B3` folded unary `U_eb` AND unified `18x18` Gram dict `G_eb_by_m`
+            (`tau = 1.0` units), matching each cluster size `m` to its exact degree-bin weights `(w_bin(m), beta_bin(m))`!
+            """
             models_d = eb_models_lean if is_lean else eb_models_full
             order_l = eb_order_lean if is_lean else eb_order_full
-            wg = w_eb_grp_l if is_lean else w_eb_grp_f
-            bg = b_eb_grp_l if is_lean else b_eb_grp_f
+            st_pack = eb_stack_lean if is_lean else eb_stack_full
+            w_bins = st_pack["weights"]
+
+            active_k = [
+                k_i for k_i in range(len(order_l))
+                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_18"))
+            ]
+            u_each: Dict[int, np.ndarray] = {}
+            g_each_mod: Dict[int, Dict[int, np.ndarray]] = {}
+            for k_i in active_k:
+                m_tag = order_l[k_i]
+                u_k, g_k = models_d[m_tag].compute_exact_b3_unary_and_gram(
+                    None, grps, use_temp=True, eval_cache=eb_eval_caches[m_tag], g_idx=g_idx
+                )
+                u_each[k_i] = u_k
+                g_each_mod[k_i] = g_k
 
             U_eb = np.zeros((len(g_idx), C), dtype=np.float64)
-            g_parts: List[Tuple[float, Dict[int, np.ndarray]]] = []
-            for k_i, m_tag in enumerate(order_l):
-                u_k, g_k = models_d[m_tag].compute_exact_b3_unary_and_gram(eb_arr_map[m_tag][g_idx], grps, use_temp=True)
-                w_eff = float(bg * wg[k_i])
-                U_eb += w_eff * u_k
-                if g_k:
-                    g_parts.append((w_eff, g_k))
-            U_eb -= np.mean(U_eb, axis=-1, keepdims=True)
-            return U_eb, _merge_gram_dicts(g_parts)
+            G_out: Dict[int, np.ndarray] = {}
+            by_bin: Dict[str, List[np.ndarray]] = defaultdict(list)
+            seen_m: set[int] = set()
+            sing_loc: List[int] = []
+            for g in grps:
+                m = len(g)
+                if m == 1:
+                    sing_loc.append(int(g[0]))
+                elif m >= 2:
+                    by_bin[degree_bin_key(m)].append(np.asarray(g, dtype=np.int64))
+                    if 2 <= m < C:
+                        seen_m.add(m)
+            if sing_loc:
+                si = np.asarray(sing_loc, dtype=np.int64)
+                U_eb[si] = _predict_eb_sing_cached(g_idx[si], is_lean)
+            for b_key, idx_list in by_bin.items():
+                rows_b = np.concatenate(idx_list)
+                wb, bb = w_bins[b_key]
+                acc_u = np.zeros((len(rows_b), C), dtype=np.float64)
+                for k_i in active_k:
+                    w_eff = float(bb * wb[k_i])
+                    if w_eff > 0.0:
+                        acc_u += w_eff * u_each[k_i][rows_b]
+                acc_u -= np.mean(acc_u, axis=-1, keepdims=True)
+                U_eb[rows_b] = acc_u
+            for m_sz in seen_m:
+                wb, bb = w_bins[degree_bin_key(m_sz)]
+                Gm_acc = np.zeros((C, C), dtype=np.float64)
+                for k_i in active_k:
+                    w_eff = float(bb * wb[k_i])
+                    if w_eff > 0.0 and m_sz in g_each_mod[k_i]:
+                        Gm_acc += w_eff * g_each_mod[k_i][m_sz]
+                G_out[m_sz] = Gm_acc
+            return U_eb, G_out
 
         def _compute_affine_exact_b3(
             tpk: Dict[str, Any],
@@ -2085,7 +2298,9 @@ def main() -> None:
                 Zsh_c, Zlg_c = _assemble_clean_stacks(tpk["pt_map"], w_cur, tpk["gv"], is_lean=is_lean)
                 Su_cur = opt_use.predict_logits(Zsh_c, Zlg_c, tpk["wl"], groups=grps_t, renormalize_singletons=True)
                 if it_e + 1 < n_em_iters:
-                    M_p1 = batched_degree_length_permanent_marginals(Su_cur, grps_t, tpk["wl"], tau_0=0.55, dtype=np.float32)
+                    M_p1 = batched_exact_b3_subset_marginalized_permanent(
+                        Su_cur, grps_t, G_by_m=None, tau=0.55, psi_scale=0.0, dtype=np.float64, scale_singletons_by_tau=False
+                    )
                     M_cur = 0.30 * M_init + 0.70 * M_p1
             return Su_cur, w_cur
 
@@ -2168,6 +2383,7 @@ def main() -> None:
                 "Pfr": (None if is_lean else tpk["Pfr"]),
                 "Pctx": (tpk["Pctx_leg"] if is_legacy else None),
                 "Lr": (tpk["Lr_lean"] if is_lean else tpk["Lr_full"]),
+                "cg_memo": tpk["cg_memo"],
             }
             M_hdg = apply_q4_hodge_stagem(
                 M_p2, pk_t, grps_t, tl_2699[g_idx], th_use,
@@ -2189,11 +2405,17 @@ def main() -> None:
             g_m18: float,
             g_part: float,
             is_lean: bool,
-            beta_attn: float = 0.50,
+            beta_attn: float = 0.0,
+            n_em_iters: int = 1,
+            M_p1_precomputed: Optional[np.ndarray] = None,
         ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+            """
+            `Codex M3.1 & M3.2` Aligned `EB + LOO-EM` Inference Function:
+              Validation and outer test execute the 100% identical `(beta_attn, n_em_iters)` path!
+            """
             grps_t = tpk["grps"]
             L_op_s = tpk["L_op_sing_l"] if is_lean else tpk["L_op_sing_f"]
-            L_eb_s, _ = _predict_eb_looem(tpk["g_idx"], [[i] for i in range(len(tpk["g_idx"]))], None, is_lean=is_lean, beta_attn=0.0)
+            L_eb_s = _predict_eb_sing_cached(tpk["g_idx"], is_lean=is_lean)
             L_sing_f = (1.0 - g_sing) * L_op_s + g_sing * L_eb_s
             L_sing_f -= np.mean(L_sing_f, axis=-1, keepdims=True)
             M0_f = softmax(L_sing_f, axis=1)
@@ -2215,13 +2437,20 @@ def main() -> None:
                         out_s[ii] = 0.55 * (L_c - np.mean(L_c, axis=-1, keepdims=True))
                 return out_s
 
-            Su_a1, _ = _compute_affine_looem_clean(tpk, M0_f, is_lean=is_lean, n_em_iters=1)
-            _, L_eg1 = _predict_eb_looem(tpk["g_idx"], grps_t, M0_f, is_lean=is_lean, beta_attn=beta_attn)
-            Su_1 = _blend_g(Su_a1, L_eg1)
-            M_p1 = batched_degree_length_permanent_marginals(Su_1, grps_t, tpk["wl"], tau_0=0.55, dtype=np.float32)
+            if int(n_em_iters) > 1 and M_p1_precomputed is not None:
+                M_p1 = M_p1_precomputed
+            else:
+                Su_a1, w_a1 = _compute_affine_looem_clean(tpk, M0_f, is_lean=is_lean, n_em_iters=1)
+                _, L_eg1 = _predict_eb_looem(tpk["g_idx"], grps_t, M0_f, is_lean=is_lean, beta_attn=beta_attn, compute_sing=False)
+                Su_1 = _blend_g(Su_a1, L_eg1)
+                if int(n_em_iters) <= 1:
+                    return Su_1, w_a1
+                M_p1 = batched_exact_b3_subset_marginalized_permanent(
+                    Su_1, grps_t, G_by_m=None, tau=0.55, psi_scale=0.0, dtype=np.float64, scale_singletons_by_tau=False
+                )
             M_15 = 0.30 * M0_f + 0.70 * M_p1
             Su_a2, w_a2 = _compute_affine_looem_clean(tpk, M_15, is_lean=is_lean, n_em_iters=1)
-            _, L_eg2 = _predict_eb_looem(tpk["g_idx"], grps_t, M_15, is_lean=is_lean, beta_attn=beta_attn)
+            _, L_eg2 = _predict_eb_looem(tpk["g_idx"], grps_t, M_15, is_lean=is_lean, beta_attn=beta_attn, compute_sing=False)
             return _blend_g(Su_a2, L_eg2), w_a2
 
         def _fuse_clean_eb_exact_b3(
@@ -2237,7 +2466,7 @@ def main() -> None:
             """
             grps_t = tpk["grps"]
             L_op_s = tpk["L_op_sing_l"] if is_lean else tpk["L_op_sing_f"]
-            L_eb_s, _ = _predict_eb_looem(tpk["g_idx"], [[i] for i in range(len(tpk["g_idx"]))], None, is_lean=is_lean, beta_attn=0.0)
+            L_eb_s = _predict_eb_sing_cached(tpk["g_idx"], is_lean=is_lean)
             L_sing_f = (1.0 - g_sing) * L_op_s + g_sing * L_eb_s
             L_sing_f -= np.mean(L_sing_f, axis=-1, keepdims=True)
             if not any(len(g) >= 2 for g in grps_t):
@@ -2260,13 +2489,11 @@ def main() -> None:
                     Su_out[ii] = 0.55 * (L_c - np.mean(L_c, axis=-1, keepdims=True))
 
             # Match exact `tau = 0.55` coordinates on the unified Gram matrix `G_tot_by_m` for all `2 <= m < C`!
-            # Since `Su_out / 0.55 = (1 - g_part) * (U_aff / 0.55) + g_part * U_eb`,
-            # `G_tot / 0.55 = (1 - g_part) * (G_aff / 0.55) + g_part * G_eb` => `G_tot = (1 - g_part) * G_aff + 0.55 * g_part * G_eb`!
             G_tot_by_m = _merge_gram_dicts([(1.0 - g_part, G_aff_by_m), (0.55 * g_part, G_eb_by_m)])
             return Su_out, G_tot_by_m, w_b3
 
         # ---------------------------------------------------------------------
-        # Step E: Low-DoF Inner `va_r` Calibration (`0` `te_r` touch!)
+        # Step E: Aligned Inner `va_r` Calibration (`Codex M3.1, M3.2, 6.3 Step C`, `0` `te_r` touch!)
         # ---------------------------------------------------------------------
         df_va_m18 = build_shuffled_kaggle_test_df(va_r, seed=rot_i * 19 + 1)
         y_va_m18 = np.array([y_all_2699[id_to_gidx[str(x)]] for x in df_va_m18["id"].tolist()], dtype=np.int64)
@@ -2277,73 +2504,193 @@ def main() -> None:
         y_va_unv = np.array([y_all_2699[id_to_gidx[str(x)]] for x in df_va_unv["id"].tolist()], dtype=np.int64)
         tpk_va_unv = _extract_test_pack(df_va_unv)
 
-        L_eb_s_va_f, _ = _predict_eb_looem(tpk_va_m18["g_idx"], [[i] for i in range(len(va_r))], None, is_lean=False)
+        L_eb_s_va_f = _predict_eb_sing_cached(tpk_va_m18["g_idx"], is_lean=False)
         gamma_sing_f = _fit_1d_blend_gamma(tpk_va_m18["L_op_sing_f"], L_eb_s_va_f, y_va_m18, gamma_prior=g_sing_oof_f, lam_prior=0.025)
-        L_eb_s_va_l, _ = _predict_eb_looem(tpk_va_m18["g_idx"], [[i] for i in range(len(va_r))], None, is_lean=True)
+        L_eb_s_va_l = _predict_eb_sing_cached(tpk_va_m18["g_idx"], is_lean=True)
         gamma_sing_l = _fit_1d_blend_gamma(tpk_va_m18["L_op_sing_l"], L_eb_s_va_l, y_va_m18, gamma_prior=g_sing_oof_l, lam_prior=0.025)
 
-        M0_va_m18_f = softmax((1.0 - gamma_sing_f) * tpk_va_m18["L_op_sing_f"] + gamma_sing_f * L_eb_s_va_f, axis=1)
-        Su_va_m18_aff_f, _ = _compute_affine_looem_clean(tpk_va_m18, M0_va_m18_f, is_lean=False, n_em_iters=1)
-        _, L_eb_g_va_m18_f = _predict_eb_looem(tpk_va_m18["g_idx"], tpk_va_m18["grps"], M0_va_m18_f, is_lean=False)
-        gamma_m18_f = _fit_1d_blend_gamma(Su_va_m18_aff_f / 0.55, L_eb_g_va_m18_f, y_va_m18, gamma_prior=g_grp_oof_f, lam_prior=0.025)
-
-        L_eb_s_va_unv_f, _ = _predict_eb_looem(tpk_va_unv["g_idx"], [[i] for i in range(len(y_va_unv))], None, is_lean=False)
+        L_sing_va_m18_f = (1.0 - gamma_sing_f) * tpk_va_m18["L_op_sing_f"] + gamma_sing_f * L_eb_s_va_f
+        M0_va_m18_f = softmax(L_sing_va_m18_f, axis=1)
+        L_eb_s_va_unv_f = _predict_eb_sing_cached(tpk_va_unv["g_idx"], is_lean=False)
         M0_va_unv_f = softmax((1.0 - gamma_sing_f) * tpk_va_unv["L_op_sing_f"] + gamma_sing_f * L_eb_s_va_unv_f, axis=1)
-        Su_va_unv_aff_f, _ = _compute_affine_looem_clean(tpk_va_unv, M0_va_unv_f, is_lean=False, n_em_iters=2)
-        _, L_eb_g_va_unv_f = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_f, is_lean=False)
-        gamma_part_f = _fit_1d_blend_gamma(Su_va_unv_aff_f / 0.55, L_eb_g_va_unv_f, y_va_unv, gamma_prior=g_grp_oof_f, lam_prior=0.025)
 
-        M0_va_m18_l = softmax((1.0 - gamma_sing_l) * tpk_va_m18["L_op_sing_l"] + gamma_sing_l * L_eb_s_va_l, axis=1)
+        # `Codex M3.1 & M3.2`: Calibrate `M3_EB_LOOEM` (`beta_attn` & `n_em_iters`) on `va_r` using the EXACT same
+        # candidate inference function deployed at outer test (`beta_attn=0.0, n_em_iters=1` clean default; only accept
+        # attention or 2nd EM iteration if held-out `va_unv` permanent NLL strictly improves by >= 5e-4)!
+        Su_va_m18_aff1_f, _ = _compute_affine_looem_clean(tpk_va_m18, M0_va_m18_f, is_lean=False, n_em_iters=1)
+        Su_va_unv_aff1_f, _ = _compute_affine_looem_clean(tpk_va_unv, M0_va_unv_f, is_lean=False, n_em_iters=1)
+        idx_vu = np.arange(len(y_va_unv), dtype=np.int64)
+
+        best_m3_beta_attn_f = 0.0
+        best_m3_em_iters_f = 1
+        _, L_eb_g_m18_b0 = _predict_eb_looem(tpk_va_m18["g_idx"], tpk_va_m18["grps"], M0_va_m18_f, is_lean=False, beta_attn=0.0, compute_sing=False)
+        _, L_eb_g_unv_b0 = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_f, is_lean=False, beta_attn=0.0, compute_sing=False)
+        gamma_m18_f = _fit_1d_blend_gamma(Su_va_m18_aff1_f / 0.55, L_eb_g_m18_b0, y_va_m18, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+        gamma_part_f = _fit_1d_blend_gamma(Su_va_unv_aff1_f / 0.55, L_eb_g_unv_b0, y_va_unv, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+        Su_m3_va_base, _ = _fuse_clean_eb_looem(tpk_va_unv, gamma_sing_f, gamma_m18_f, gamma_part_f, is_lean=False, beta_attn=0.0, n_em_iters=1)
+        M_m3_va_base = batched_exact_b3_subset_marginalized_permanent(Su_m3_va_base, tpk_va_unv["grps"], G_by_m=None, tau=0.55, psi_scale=0.0, dtype=np.float64, scale_singletons_by_tau=False)
+        best_m3_nll = -float(np.mean(np.log(np.clip(M_m3_va_base[idx_vu, y_va_unv], 1e-12, 1.0))))
+
+        m3_p1_by_b: Dict[float, Tuple[float, float, np.ndarray]] = {
+            0.0: (gamma_m18_f, gamma_part_f, M_m3_va_base)
+        }
+        for cand_b_attn, cand_it in ((0.0, 2), (0.20, 1), (0.45, 1), (0.20, 2)):
+            if cand_b_attn in m3_p1_by_b:
+                gm18_c, gprt_c, m_p1_cached = m3_p1_by_b[cand_b_attn]
+            else:
+                _, L_eb_m18_c = _predict_eb_looem(tpk_va_m18["g_idx"], tpk_va_m18["grps"], M0_va_m18_f, is_lean=False, beta_attn=cand_b_attn, compute_sing=False)
+                _, L_eb_unv_c = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_f, is_lean=False, beta_attn=cand_b_attn, compute_sing=False)
+                gm18_c = _fit_1d_blend_gamma(Su_va_m18_aff1_f / 0.55, L_eb_m18_c, y_va_m18, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+                gprt_c = _fit_1d_blend_gamma(Su_va_unv_aff1_f / 0.55, L_eb_unv_c, y_va_unv, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+                m_p1_cached = None  # type: ignore[assignment]
+            Su_c, _ = _fuse_clean_eb_looem(
+                tpk_va_unv, gamma_sing_f, gm18_c, gprt_c, is_lean=False,
+                beta_attn=cand_b_attn, n_em_iters=cand_it, M_p1_precomputed=m_p1_cached,
+            )
+            M_c = batched_exact_b3_subset_marginalized_permanent(Su_c, tpk_va_unv["grps"], G_by_m=None, tau=0.55, psi_scale=0.0, dtype=np.float64, scale_singletons_by_tau=False)
+            if cand_it == 1:
+                m3_p1_by_b[cand_b_attn] = (gm18_c, gprt_c, M_c)
+            nll_c = -float(np.mean(np.log(np.clip(M_c[idx_vu, y_va_unv], 1e-12, 1.0))))
+            if nll_c <= best_m3_nll - 5e-4:
+                best_m3_nll = nll_c
+                best_m3_beta_attn_f = cand_b_attn
+                best_m3_em_iters_f = cand_it
+                gamma_m18_f = gm18_c
+                gamma_part_f = gprt_c
+
+        L_sing_va_m18_l = (1.0 - gamma_sing_l) * tpk_va_m18["L_op_sing_l"] + gamma_sing_l * L_eb_s_va_l
+        M0_va_m18_l = softmax(L_sing_va_m18_l, axis=1)
         Su_va_m18_aff_l, _ = _compute_affine_looem_clean(tpk_va_m18, M0_va_m18_l, is_lean=True, n_em_iters=1)
-        _, L_eb_g_va_m18_l = _predict_eb_looem(tpk_va_m18["g_idx"], tpk_va_m18["grps"], M0_va_m18_l, is_lean=True)
+        _, L_eb_g_va_m18_l = _predict_eb_looem(tpk_va_m18["g_idx"], tpk_va_m18["grps"], M0_va_m18_l, is_lean=True, beta_attn=0.0, compute_sing=False)
         gamma_m18_l = _fit_1d_blend_gamma(Su_va_m18_aff_l / 0.55, L_eb_g_va_m18_l, y_va_m18, gamma_prior=g_grp_oof_l, lam_prior=0.025)
 
-        L_eb_s_va_unv_l, _ = _predict_eb_looem(tpk_va_unv["g_idx"], [[i] for i in range(len(y_va_unv))], None, is_lean=True)
+        L_eb_s_va_unv_l = _predict_eb_sing_cached(tpk_va_unv["g_idx"], is_lean=True)
         M0_va_unv_l = softmax((1.0 - gamma_sing_l) * tpk_va_unv["L_op_sing_l"] + gamma_sing_l * L_eb_s_va_unv_l, axis=1)
-        Su_va_unv_aff_l, _ = _compute_affine_looem_clean(tpk_va_unv, M0_va_unv_l, is_lean=True, n_em_iters=2)
-        _, L_eb_g_va_unv_l = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_l, is_lean=True)
+        Su_va_unv_aff_l, _ = _compute_affine_looem_clean(tpk_va_unv, M0_va_unv_l, is_lean=True, n_em_iters=1)
+        _, L_eb_g_va_unv_l = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_l, is_lean=True, beta_attn=0.0, compute_sing=False)
         gamma_part_l = _fit_1d_blend_gamma(Su_va_unv_aff_l / 0.55, L_eb_g_va_unv_l, y_va_unv, gamma_prior=g_grp_oof_l, lam_prior=0.025)
 
-        # Tune `gamma_part_b3_f/l` directly on `(U_aff_va_unv / 0.55, U_eb_va_unv)` + 1-scalar `psi_scale` (`#BHM-S2`)!
+        # Tune `gamma_m18_b3` & `gamma_part_b3` directly on `(U_aff / 0.55, U_eb)` + Shared-Forward `F` 4-point `psi_scale` sweep (`Codex 6.3 Step C`)!
+        U_aff_m18_f, _, _ = _compute_affine_exact_b3(tpk_va_m18, is_lean=False)
+        U_eb_m18_f, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=False)
+        gamma_m18_b3_f = _fit_1d_blend_gamma(U_aff_m18_f / 0.55, U_eb_m18_f, y_va_m18, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+
         U_aff_vu_f, _, _ = _compute_affine_exact_b3(tpk_va_unv, is_lean=False)
         U_eb_vu_f, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=False)
         gamma_part_b3_f = _fit_1d_blend_gamma(U_aff_vu_f / 0.55, U_eb_vu_f, y_va_unv, gamma_prior=gamma_part_f, lam_prior=0.025)
+
+        U_aff_m18_l, _, _ = _compute_affine_exact_b3(tpk_va_m18, is_lean=True)
+        U_eb_m18_l, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=True)
+        gamma_m18_b3_l = _fit_1d_blend_gamma(U_aff_m18_l / 0.55, U_eb_m18_l, y_va_m18, gamma_prior=g_grp_oof_l, lam_prior=0.025)
 
         U_aff_vu_l, _, _ = _compute_affine_exact_b3(tpk_va_unv, is_lean=True)
         U_eb_vu_l, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=True)
         gamma_part_b3_l = _fit_1d_blend_gamma(U_aff_vu_l / 0.55, U_eb_vu_l, y_va_unv, gamma_prior=gamma_part_l, lam_prior=0.025)
 
-        Su_va_unv_b3, G_va_unv_b3, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_f, gamma_m18_f, gamma_part_b3_f, is_lean=False)
+        psi_cands = (0.0, 0.35, 0.65, 1.0)
+        Su_va_unv_b3, G_va_unv_b3, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
+        M_psi_list_f = batched_exact_b3_forward_and_multi_psi_marginals(
+            Su_va_unv_b3, tpk_va_unv["grps"], G_va_unv_b3, psi_cands, tau=0.55, scale_singletons_by_tau=False
+        )
         best_psi_f, best_psi_nll = 1.0, float("inf")
-        idx_vu = np.arange(len(y_va_unv), dtype=np.int64)
-        for cand_psi in (0.0, 0.35, 0.65, 1.0):
-            M_psi = batched_exact_b3_subset_marginalized_permanent(Su_va_unv_b3, tpk_va_unv["grps"], G_va_unv_b3, tau=0.55, psi_scale=cand_psi, dtype=np.float64)
+        for cand_psi, M_psi in zip(psi_cands, M_psi_list_f):
             nll_p = -float(np.mean(np.log(np.clip(M_psi[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
             if nll_p < best_psi_nll:
                 best_psi_nll, best_psi_f = nll_p, cand_psi
 
-        Su_va_unv_b3_l, G_va_unv_b3_l, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_l, gamma_m18_l, gamma_part_b3_l, is_lean=True)
+        Su_va_unv_b3_l, G_va_unv_b3_l, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_l, gamma_m18_b3_l, gamma_part_b3_l, is_lean=True)
+        M_psi_list_l = batched_exact_b3_forward_and_multi_psi_marginals(
+            Su_va_unv_b3_l, tpk_va_unv["grps"], G_va_unv_b3_l, psi_cands, tau=0.55, scale_singletons_by_tau=False
+        )
         best_psi_l, best_psi_nll_l = 1.0, float("inf")
-        for cand_psi in (0.0, 0.35, 0.65, 1.0):
-            M_psi_l = batched_exact_b3_subset_marginalized_permanent(Su_va_unv_b3_l, tpk_va_unv["grps"], G_va_unv_b3_l, tau=0.55, psi_scale=cand_psi, dtype=np.float64)
+        for cand_psi, M_psi_l in zip(psi_cands, M_psi_list_l):
             nll_pl = -float(np.mean(np.log(np.clip(M_psi_l[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
             if nll_pl < best_psi_nll_l:
                 best_psi_nll_l, best_psi_l = nll_pl, cand_psi
 
-        # Decoders: Legacy baseline (`dec_leg`), Clean baseline (`dec_cln0`), Clean Stage M (`dec_cln_f`, `dec_cln_l`, `setvoice_weight=0.0`!)
-        M_tr_p1_leg = softmax(S_tr_leg / 0.55, axis=1)
-        M_tr_p1_cf = softmax(S_tr_cln_f / 0.55, axis=1)
-        M_tr_p1_cl = softmax(S_tr_cln_l / 0.55, axis=1)
+        # Live Rotation-0 Numerical Equivalence Assertion (`<= 1e-12` vs unoptimized Pure-NumPy Reference DP!)
+        t_parity_pause = 0.0
+        if rot_i == 0:
+            t_p0 = time.perf_counter()
+            # Take up to 2 real groups per distinct cluster size `m` from `tpk_va_unv` so every size `m` + absent-twin
+            # changed/unchanged group path is verified end-to-end against unoptimized pure-NumPy DP without 30s overhead.
+            seen_m_cnt: Dict[int, int] = defaultdict(int)
+            sub_rows_l: List[int] = []
+            sub_grps_l: List[np.ndarray] = []
+            cur_off = 0
+            for g_chk in tpk_va_unv["grps"]:
+                m_c = len(g_chk)
+                if seen_m_cnt[m_c] < 2:
+                    seen_m_cnt[m_c] += 1
+                    sub_rows_l.extend(int(r_i) for r_i in g_chk)
+                    sub_grps_l.append(np.arange(cur_off, cur_off + m_c, dtype=np.int64))
+                    cur_off += m_c
+            sub_idx = np.asarray(sub_rows_l, dtype=np.int64)
 
-        dec_leg = MacroBalancedSoftAndInjectiveDecoder(n_classes=C, setvoice_weight=0.04).fit_source_attractor_bias(M_tr_p1_leg, y_tr)
-        Su_va_m18_leg = opt_leg.predict_logits(tpk_va_m18["Zsh_leg"], tpk_va_m18["Zlg_leg"], tpk_va_m18["wl"], groups=tpk_va_m18["grps"], renormalize_singletons=True)
-        Mh_va_m18_leg = _run_hodge(tpk_va_m18, Su_va_m18_leg, tpk_va_m18["w_naive"], pair_specs_leg, th_leg, False, True, False)
-        Su_va_unv_leg = opt_leg.predict_logits(tpk_va_unv["Zsh_leg"], tpk_va_unv["Zlg_leg"], tpk_va_unv["wl"], groups=tpk_va_unv["grps"], renormalize_singletons=True)
-        Mh_va_unv_leg = _run_hodge(tpk_va_unv, Su_va_unv_leg, tpk_va_unv["w_naive"], pair_specs_leg, th_leg, False, True, False)
-        dec_leg.tune_on_inner_layouts([
-            (Mh_va_m18_leg, Su_va_m18_leg, tpk_va_m18["grps"], tpk_va_m18["wl"], tpk_va_m18["M_sv_leg"], tpk_va_m18["coh"], y_va_m18, 1.0),
-            (Mh_va_unv_leg, Su_va_unv_leg, tpk_va_unv["grps"], tpk_va_unv["wl"], tpk_va_unv["M_sv_leg"], tpk_va_unv["coh"], y_va_unv, 1.6),
-        ])
+            M_fast_sub_psi = batched_exact_b3_forward_and_multi_psi_marginals(
+                Su_va_unv_b3[sub_idx], sub_grps_l, G_va_unv_b3, psi_cands, tau=0.55, scale_singletons_by_tau=False
+            )
+            for c_i, cand_psi in enumerate(psi_cands):
+                M_ref_psi = batched_exact_b3_subset_marginalized_permanent(
+                    Su_va_unv_b3[sub_idx], sub_grps_l, G_va_unv_b3, tau=0.55,
+                    psi_scale=cand_psi, dtype=np.float64, scale_singletons_by_tau=False, force_numpy_ref=True,
+                )
+                live_dp_parity_checks["rot0_shared_fwd_multi_psi_vs_numpy_ref_max_err"] = max(
+                    live_dp_parity_checks["rot0_shared_fwd_multi_psi_vs_numpy_ref_max_err"],
+                    float(np.max(np.abs(M_fast_sub_psi[c_i] - M_ref_psi))),
+                )
+            # Verify changed-group-only + fast DP vs full-partial-recompute + pure-NumPy ref DP inside `compute_analytical_marginals_stagem`!
+            P_l_chk, prs_chk, gam_chk = [], [], []
+            src_chk = {"Pt25": tpk_va_unv["Pt25"], "Pfr": tpk_va_unv["Pfr"], "Psk": tpk_va_unv["Psk"], "Psl": tpk_va_unv["Psl"]}
+            for tg_e, (pc_e, _) in tpk_va_unv["extra_p"].items():
+                src_chk[tg_e] = pc_e
+            for tag_s, keep_cols, prs_s, gm_s in pair_specs_cln_f:
+                ms_c = src_chk.get(tag_s)
+                if ms_c is not None:
+                    P_l_chk.append(ms_c[sub_idx][:, keep_cols])
+                    prs_chk.extend(prs_s)
+                    gam_chk.append(gm_s)
+            Pb_chk = np.hstack(P_l_chk) if P_l_chk else np.zeros((len(sub_idx), 0), dtype=np.float64)
+            gb_chk = np.concatenate(gam_chk) if gam_chk else np.zeros(0, dtype=np.float64)
+            sub_gidx = tpk_va_unv["g_idx"][sub_idx]
+            Zcl_chk = {cn: Z_cl_2699[cn][sub_gidx] for cn in DEFAULT_SIBLING_CLADES}
+            abs_full = _build_absent_twin_list(tpk_va_unv, pair_specs_cln_f, False)
+            abs_chk = [(d_o, p_r[sub_idx], kc, gm_s) for (d_o, p_r, kc, gm_s) in abs_full]
+            M_fast_fullpipe = compute_analytical_marginals_stagem(
+                Su_va_unv_b3[sub_idx], sub_grps_l, tpk_va_unv["wl"][sub_idx], Pb_chk, prs_chk, gb_chk, Zcl_chk, tl_2699[sub_gidx],
+                allow_partial_clades=True, protect_m18_bijection=True, G_by_m_b3=G_va_unv_b3, psi_scale_b3=best_psi_f,
+                absent_twin_debiasers=abs_chk, force_numpy_ref_dp=False, recompute_all_partial_on_absent_twin=False,
+            )
+            M_ref_fullpipe = compute_analytical_marginals_stagem(
+                Su_va_unv_b3[sub_idx], sub_grps_l, tpk_va_unv["wl"][sub_idx], Pb_chk, prs_chk, gb_chk, Zcl_chk, tl_2699[sub_gidx],
+                allow_partial_clades=True, protect_m18_bijection=True, G_by_m_b3=G_va_unv_b3, psi_scale_b3=best_psi_f,
+                absent_twin_debiasers=abs_chk, force_numpy_ref_dp=True, recompute_all_partial_on_absent_twin=True,
+            )
+            live_dp_parity_checks["rot0_changed_group_fast_vs_numpy_ref_max_err"] = float(np.max(np.abs(M_fast_fullpipe - M_ref_fullpipe)))
+            assert live_dp_parity_checks["rot0_shared_fwd_multi_psi_vs_numpy_ref_max_err"] <= 1e-12
+            assert live_dp_parity_checks["rot0_changed_group_fast_vs_numpy_ref_max_err"] <= 1e-12
+            from ntl_ext.codex_prompt_permanent_and_interaction import _BITMASK_TABLE_CACHE as _BM_REF_CACHE
+
+            _BM_REF_CACHE.clear()
+            gc.collect()
+            t_parity_pause = time.perf_counter() - t_p0
+            live_dp_parity_checks["rot0_parity_verification_sec"] = round(t_parity_pause, 3)
+
+        # Decoders: Legacy baseline (`dec_leg` if `run_legacy`), Clean baseline (`dec_cln0`), Clean Stage M (`dec_cln_f`, `dec_cln_l`, `setvoice_weight=0.0`!)
+        M_tr_p1_cf = softmax(S_tr_cln_f / 0.55, axis=1)
+        if run_legacy and opt_leg is not None:
+            M_tr_p1_leg = softmax(S_tr_leg / 0.55, axis=1)
+            dec_leg: Optional[MacroBalancedSoftAndInjectiveDecoder] = MacroBalancedSoftAndInjectiveDecoder(n_classes=C, setvoice_weight=0.04).fit_source_attractor_bias(M_tr_p1_leg, y_tr)
+            Su_va_m18_leg = opt_leg.predict_logits(tpk_va_m18["Zsh_leg"], tpk_va_m18["Zlg_leg"], tpk_va_m18["wl"], groups=tpk_va_m18["grps"], renormalize_singletons=True)
+            Mh_va_m18_leg = _run_hodge(tpk_va_m18, Su_va_m18_leg, tpk_va_m18["w_naive"], pair_specs_leg, th_leg, False, True, False)
+            Su_va_unv_leg = opt_leg.predict_logits(tpk_va_unv["Zsh_leg"], tpk_va_unv["Zlg_leg"], tpk_va_unv["wl"], groups=tpk_va_unv["grps"], renormalize_singletons=True)
+            Mh_va_unv_leg = _run_hodge(tpk_va_unv, Su_va_unv_leg, tpk_va_unv["w_naive"], pair_specs_leg, th_leg, False, True, False)
+            dec_leg.tune_on_inner_layouts([
+                (Mh_va_m18_leg, Su_va_m18_leg, tpk_va_m18["grps"], tpk_va_m18["wl"], tpk_va_m18["M_sv_leg"], tpk_va_m18["coh"], y_va_m18, 1.0),
+                (Mh_va_unv_leg, Su_va_unv_leg, tpk_va_unv["grps"], tpk_va_unv["wl"], tpk_va_unv["M_sv_leg"], tpk_va_unv["coh"], y_va_unv, 1.6),
+            ])
+        else:
+            dec_leg = None
 
         dec_cln0 = MacroBalancedSoftAndInjectiveDecoder(n_classes=C, setvoice_weight=0.0).fit_source_attractor_bias(M_tr_p1_cf, y_tr)
         Su_va_m18_c0 = opt_cln_f.predict_logits(tpk_va_m18["Zsh_cln_f"], tpk_va_m18["Zlg_cln_f"], tpk_va_m18["wl"], groups=tpk_va_m18["grps"], renormalize_singletons=True)
@@ -2380,37 +2727,103 @@ def main() -> None:
         )
         M_tr_stagem_f = softmax((1.0 - gamma_part_f) * ((S_tr_cln_f + b_cln_f[None, :]) / 0.55) + gamma_part_f * L_eb_grp_tr_oof_f, axis=1)
         M_tr_stagem_l = softmax((1.0 - gamma_part_l) * ((S_tr_cln_l + b_cln_l[None, :]) / 0.55) + gamma_part_l * L_eb_grp_tr_oof_l, axis=1)
-        # Strict Codex-P0 clean decoders (`setvoice_weight = 0.0`, `M_sv = None`!)
         dec_cln_f = DegreeGatedUnifiedVOXV3Decoder(n_classes=C, setvoice_weight=0.0, enable_singleton_bayes_ca=True).fit_on_train_oof(M_tr_stagem_f, L_tr_sing_f, y_tr)
         dec_cln_l = DegreeGatedUnifiedVOXV3Decoder(n_classes=C, setvoice_weight=0.0, enable_singleton_bayes_ca=True).fit_on_train_oof(M_tr_stagem_l, L_tr_sing_l, y_tr)
+
+        # `Codex 2.2` Validation Gate for Singleton MAP vs `BayesMacroCA` on inner `va_r` (`L-Decode:1511-1525`)!
+        loc_va_s1 = sample_kaggle_layout_indices(p_all_2699[va_r], "singleton_m1", seed=rot_i * 19 + 4, y_int=y_all_2699[va_r], n_classes=C)
+        for dec_u, L_va_all in ((dec_cln_f, L_sing_va_m18_f), (dec_cln_l, L_sing_va_m18_l)):
+            if dec_u.bayes_ca_decoder_ is not None and len(loc_va_s1) >= C:
+                Ps_va_s = softmax(L_va_all[loc_va_s1], axis=1)
+                yv_s = y_va_m18[loc_va_s1]
+                pr_map_s = np.argmax(Ps_va_s, axis=1).astype(np.int64)
+                pr_ca_s = dec_u.bayes_ca_decoder_.decode(Ps_va_s, _canonicalize_groups_for_ca(Ps_va_s, [[i] for i in range(len(yv_s))]))
+                dec_u.use_bayes_ca_on_singletons_ = bool(_safe_ba_pct(yv_s, pr_ca_s) >= _safe_ba_pct(yv_s, pr_map_s))
 
         rot_telemetry.append({
             "rotation_seed": int(r_seed),
             "gamma_sing_full": round(gamma_sing_f, 4),
             "gamma_m18_full": round(gamma_m18_f, 4),
             "gamma_part_full": round(gamma_part_f, 4),
+            "gamma_m18_b3_full": round(gamma_m18_b3_f, 4),
             "gamma_part_b3_full": round(gamma_part_b3_f, 4),
+            "m3_beta_attn_full": round(best_m3_beta_attn_f, 3),
+            "m3_n_em_iters_full": int(best_m3_em_iters_f),
+            "use_bayes_ca_singletons_full": bool(dec_cln_f.use_bayes_ca_on_singletons_),
             "gamma_sing_lean": round(gamma_sing_l, 4),
             "gamma_m18_lean": round(gamma_m18_l, 4),
             "gamma_part_lean": round(gamma_part_l, 4),
+            "gamma_m18_b3_lean": round(gamma_m18_b3_l, 4),
             "gamma_part_b3_lean": round(gamma_part_b3_l, 4),
             "b3_psi_scale_full": round(best_psi_f, 3),
             "b3_psi_scale_lean": round(best_psi_l, 3),
+            "op_sing_weights_full": {k: round(float(w_op_sing_f[i]), 4) for i, k in enumerate(pt_keys_f)},
             "eb_weights_sing_full": {t: round(float(w_eb_sing_f[i]), 4) for i, t in enumerate(eb_order_full)},
+            "eb_weights_m2_6_full": {t: round(float(eb_stack_full["weights"]["m2_6"][0][i]), 4) for i, t in enumerate(eb_order_full)},
+            "eb_weights_m7_12_full": {t: round(float(eb_stack_full["weights"]["m7_12"][0][i]), 4) for i, t in enumerate(eb_order_full)},
             "eb_weights_grp_full": {t: round(float(w_eb_grp_f[i]), 4) for i, t in enumerate(eb_order_full)},
             "mean_affine_eta_b": round(float(np.mean([d.eta_b_ for d in aff_deb.values()])), 4),
         })
+        stage_timings_tot["step_e_val_calibration_sec"] += max(time.perf_counter() - t_mark - t_parity_pause, 0.0)
+        t_mark = time.perf_counter()
 
         # Interactive Kaggle dummy `N = 1` & `N = 3` safety checks on outer `te_r`!
         for d_lay, d_key in (("dummy_1row", "dummy_1row_passes"), ("dummy_3rows", "dummy_3rows_passes")):
             loc_d = sample_kaggle_layout_indices(p_all_2699[te_r], d_lay, seed=rot_i)
             df_d = build_shuffled_kaggle_test_df(te_r[loc_d], seed=rot_i + 500)
             tpk_d = _extract_test_pack(df_d)
-            Su_d, G_d, w_d = _fuse_clean_eb_exact_b3(tpk_d, gamma_sing_f, gamma_m18_f, gamma_part_b3_f, is_lean=False)
+            Su_d, G_d, w_d = _fuse_clean_eb_exact_b3(tpk_d, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
             Mh_d = _run_hodge(tpk_d, Su_d, w_d, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_d, psi_scale_b3=best_psi_f, use_absent_twins=True)
             pr_d = dec_cln_f.decode(Mh_d, Su_d, tpk_d["grps"], tpk_d["wl"], M_sv=None, cohesions=tpk_d["coh"])
             validate_kaggle_submission(df_d, pd.DataFrame({"id": df_d["id"].tolist(), "model": [cls_list[int(c)] for c in pr_d]}), cls_list)
             dummy_safety[d_key] += 1
+
+        # ---------------------------------------------------------------------
+        # Step F0 (`Codex 1.2 & 2.2`): Paired All-`558`-Row Independent `|G| == 1` Pointwise Evaluation on `te_r`
+        # ---------------------------------------------------------------------
+        y_te_all558 = y_all_2699[te_r]
+        Bw_te558 = Bw_2699[te_r]
+        pt_te558: Dict[str, np.ndarray] = {
+            "ind": norm_r.transform_pointwise_stream("ind", detrend_apply(sv_ind_2699[te_r], Bw_te558, Wb_ind)[0]),
+            "xp": norm_r.transform_pointwise_stream("xp", detrend_apply(S_xp_openpool_2699[te_r], Bw_te558, Wb_xp)[0]),
+            "qwen4_dom": norm_r.transform_pointwise_stream("qwen4_dom", qwen4_dom_pack["S_dom_all_eval"][te_r]),
+        }
+        if "skr" in Wb_extra and S_sk_reader_ens_2699 is not None:
+            pt_te558["skr"] = norm_r.transform_pointwise_stream("skr", detrend_apply(S_sk_reader_ens_2699[te_r], Bw_te558, Wb_extra["skr"])[0])
+        if bert_dom_pack is not None:
+            pt_te558["bert_dom"] = norm_r.transform_pointwise_stream("bert_dom", bert_dom_pack["S_dom_all_eval"][te_r])
+        if "skr_plda" in Wb_extra and S_sk_reader_plda_2699 is not None:
+            pt_te558["skr_plda"] = norm_r.transform_pointwise_stream("skr_plda", detrend_apply(S_sk_reader_plda_2699[te_r], Bw_te558, Wb_extra["skr_plda"])[0])
+        if "slh" in Wb_extra and S_sl_h100_2699 is not None:
+            pt_te558["slh"] = norm_r.transform_pointwise_stream("slh", detrend_apply(S_sl_h100_2699[te_r], Bw_te558, Wb_extra["slh"])[0])
+        for ep in extra_openpool_packs:
+            tg = ep["tag"]
+            pt_te558[tg] = norm_r.transform_pointwise_stream(tg, detrend_apply(ep["logits_ens"][te_r], Bw_te558, Wb_extra[tg])[0])
+            if tg in ep_dom_packs:
+                pt_te558[f"{tg}_dom"] = norm_r.transform_pointwise_stream(f"{tg}_dom", ep_dom_packs[tg]["S_dom_all_eval"][te_r])
+            if f"{tg}_plda" in Wb_extra and ep["logits_plda"] is not None:
+                pt_te558[f"{tg}_plda"] = norm_r.transform_pointwise_stream(f"{tg}_plda", detrend_apply(ep["logits_plda"][te_r], Bw_te558, Wb_extra[f"{tg}_plda"])[0])
+
+        L_op558_f = b_op_sing_f * sum(w_op_sing_f[i] * pt_te558[k] for i, k in enumerate(pt_keys_f) if float(w_op_sing_f[i]) > 0.0)
+        L_op558_f = np.asarray(L_op558_f, dtype=np.float64) - np.mean(L_op558_f, axis=-1, keepdims=True)
+        L_op558_l = b_op_sing_l * sum(w_op_sing_l[i] * pt_te558[k] for i, k in enumerate(pt_keys_l) if float(w_op_sing_l[i]) > 0.0)
+        L_op558_l = np.asarray(L_op558_l, dtype=np.float64) - np.mean(L_op558_l, axis=-1, keepdims=True)
+        L_sing558_f = (1.0 - gamma_sing_f) * L_op558_f + gamma_sing_f * _predict_eb_sing_cached(te_r, is_lean=False)
+        L_sing558_l = (1.0 - gamma_sing_l) * L_op558_l + gamma_sing_l * _predict_eb_sing_cached(te_r, is_lean=True)
+        if S_sk_reader_ens_2699 is not None:
+            paired_m1_all558_controls["C1_BERT_Raw_Ens_MAP"].append(_safe_ba_pct(y_te_all558, np.argmax(S_sk_reader_ens_2699[te_r], axis=1)))
+        if bert_dom_pack is not None:
+            paired_m1_all558_controls["C2_BERT_Dedicated_DomAdapter_MAP"].append(_safe_ba_pct(y_te_all558, np.argmax(bert_dom_pack["S_dom_all_eval"][te_r], axis=1)))
+        paired_m1_all558_controls["C3_Qwen4_Dedicated_DomAdapter_MAP"].append(_safe_ba_pct(y_te_all558, np.argmax(qwen4_dom_pack["S_dom_all_eval"][te_r], axis=1)))
+        paired_m1_all558_controls["C4_StageM_Lean_Pointwise_Simplex_MAP"].append(_safe_ba_pct(y_te_all558, np.argmax(L_sing558_l, axis=1)))
+        paired_m1_all558_controls["C5_StageM_Full_Pointwise_Simplex_MAP"].append(_safe_ba_pct(y_te_all558, np.argmax(L_sing558_f, axis=1)))
+        P558_f = softmax(L_sing558_f, axis=1)
+        pr558_ca = (
+            dec_cln_f.bayes_ca_decoder_.decode(P558_f, _canonicalize_groups_for_ca(P558_f, [[i] for i in range(len(te_r))]))
+            if dec_cln_f.bayes_ca_decoder_ is not None
+            else np.argmax(P558_f, axis=1)
+        )
+        paired_m1_all558_controls["C6_StageM_Full_Pointwise_BayesMacroCA"].append(_safe_ba_pct(y_te_all558, pr558_ca))
 
         # ---------------------------------------------------------------------
         # Step F: Blind Shuffled Kaggle `test_df[['id', 'text']]` Evaluation on Outer `te_r`
@@ -2425,10 +2838,11 @@ def main() -> None:
                 dummy_safety["singleton_no_false_merge_rotations"] += 1
 
             # --- M0_Legacy: Stage K Baseline WITH Prebaked Caches (Codex P0 inflation diagnostic ONLY) ---
-            Su_leg = opt_leg.predict_logits(tpk["Zsh_leg"], tpk["Zlg_leg"], tpk["wl"], groups=tpk["grps"], renormalize_singletons=True)
-            Mh_leg = _run_hodge(tpk, Su_leg, tpk["w_naive"], pair_specs_leg, th_leg, False, True, False)
-            pr_leg = dec_leg.decode(Mh_leg, Su_leg, tpk["grps"], tpk["wl"], M_sv=tpk["M_sv_leg"], cohesions=tpk["coh"], mode="injective_macro_ba")
-            score_and_log("M0_Legacy_WithPrebaked_Ref", lay, test_df, pr_leg, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
+            if run_legacy and opt_leg is not None and dec_leg is not None:
+                Su_leg = opt_leg.predict_logits(tpk["Zsh_leg"], tpk["Zlg_leg"], tpk["wl"], groups=tpk["grps"], renormalize_singletons=True)
+                Mh_leg = _run_hodge(tpk, Su_leg, tpk["w_naive"], pair_specs_leg, th_leg, False, True, False)
+                pr_leg = dec_leg.decode(Mh_leg, Su_leg, tpk["grps"], tpk["wl"], M_sv=tpk["M_sv_leg"], cohesions=tpk["coh"], mode="injective_macro_ba")
+                score_and_log("M0_Legacy_WithPrebaked_Ref", lay, test_df, pr_leg, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
             # --- M0_Clean: 100% Zero-Hidden-Peer Baseline (Naive (m-1)/17 FWL) ---
             Su_c0 = opt_cln_f.predict_logits(tpk["Zsh_cln_f"], tpk["Zlg_cln_f"], tpk["wl"], groups=tpk["grps"], renormalize_singletons=True)
@@ -2436,89 +2850,109 @@ def main() -> None:
             pr_c0 = dec_cln0.decode(Mh_c0, Su_c0, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"], mode="injective_macro_ba")
             score_and_log("M0_Clean_ZeroHiddenPeer_NaiveFWL", lay, test_df, pr_c0, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M1_Clean: Pure Iterative Affine LOO-EM-Subset-FWL + Absent-Twin Pairwise ONLY (`0` EB!) ---
-            if lay in ("full_m18", "singleton_m1"):
-                pr_m1 = pr_c0
-            else:
-                M0_op_te = softmax(tpk["L_op_sing_f"], axis=1)
-                Su_m1, w_m1 = _compute_affine_looem_clean(tpk, M0_op_te, is_lean=False, n_em_iters=2)
-                Mh_m1 = _run_hodge(tpk, Su_m1, w_m1, pair_specs_cln_f, th_cln_f, False, False, True, use_absent_twins=True)
-                pr_m1 = dec_cln0.decode(Mh_m1, Su_m1, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"], mode="injective_macro_ba")
-            score_and_log("M1_Clean_Affine_LOO_EM_SubsetFWL_Only", lay, test_df, pr_m1, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
+            if "M1_Clean_Affine_LOO_EM_SubsetFWL_Only" in model_names:
+                if lay in ("full_m18", "singleton_m1"):
+                    pr_m1 = pr_c0
+                else:
+                    M0_op_te = softmax(tpk["L_op_sing_f"], axis=1)
+                    Su_m1, w_m1 = _compute_affine_looem_clean(tpk, M0_op_te, is_lean=False, n_em_iters=2)
+                    Mh_m1 = _run_hodge(tpk, Su_m1, w_m1, pair_specs_cln_f, th_cln_f, False, False, True, use_absent_twins=True)
+                    pr_m1 = dec_cln0.decode(Mh_m1, Su_m1, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"], mode="injective_macro_ba")
+                score_and_log("M1_Clean_Affine_LOO_EM_SubsetFWL_Only", lay, test_df, pr_m1, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M2_Clean: Pure Closed-Form Exact `B3` Subset-Marginalized Permanent ONLY (`0` EB, head-to-head vs M1!) ---
-            if lay in ("full_m18", "singleton_m1"):
-                pr_m2 = pr_c0
-            else:
-                Su_m2, G_m2, w_m2 = _compute_affine_exact_b3(tpk, is_lean=False)
-                Mh_m2 = _run_hodge(tpk, Su_m2, w_m2, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_m2, psi_scale_b3=1.0, use_absent_twins=True)
-                pr_m2 = dec_cln0.decode(Mh_m2, Su_m2, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"], mode="injective_macro_ba")
-            score_and_log("M2_Clean_ExactB3_AffineOpenPool_Only", lay, test_df, pr_m2, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
+            if "M2_Clean_ExactB3_AffineOpenPool_Only" in model_names:
+                if lay in ("full_m18", "singleton_m1"):
+                    pr_m2 = pr_c0
+                else:
+                    Su_m2, G_m2, w_m2 = _compute_affine_exact_b3(tpk, is_lean=False)
+                    Mh_m2 = _run_hodge(tpk, Su_m2, w_m2, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_m2, psi_scale_b3=1.0, use_absent_twins=True)
+                    pr_m2 = dec_cln0.decode(Mh_m2, Su_m2, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"], mode="injective_macro_ba")
+                score_and_log("M2_Clean_ExactB3_AffineOpenPool_Only", lay, test_df, pr_m2, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M3_Clean: Active-Fold `tr_r` Multi-Modal EB + Iterative LOO-EM + Canonical QDA + Local Attn + Novel3_PB ---
-            Su_m3, w_m3 = _fuse_clean_eb_looem(tpk, gamma_sing_f, gamma_m18_f, gamma_part_f, is_lean=False, beta_attn=0.50)
-            Mh_m3 = _run_hodge(tpk, Su_m3, w_m3, pair_specs_cln_f, th_cln_f, False, False, True, use_absent_twins=True)
-            pr_m3 = dec_cln_f.decode(Mh_m3, Su_m3, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
-            score_and_log("M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB", lay, test_df, pr_m3, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
+            Su_m3: Optional[np.ndarray] = None
+            Mh_m3: Optional[np.ndarray] = None
+            pr_m3: Optional[np.ndarray] = None
+            if "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB" in model_names or "M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB" in model_names:
+                Su_m3, w_m3 = _fuse_clean_eb_looem(
+                    tpk, gamma_sing_f, gamma_m18_f, gamma_part_f, is_lean=False,
+                    beta_attn=best_m3_beta_attn_f, n_em_iters=best_m3_em_iters_f,
+                )
+                Mh_m3 = _run_hodge(tpk, Su_m3, w_m3, pair_specs_cln_f, th_cln_f, False, False, True, use_absent_twins=True)
+                pr_m3 = dec_cln_f.decode(Mh_m3, Su_m3, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
+                if "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB" in model_names:
+                    score_and_log("M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB", lay, test_df, pr_m3, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M4_Clean: Active-Fold `tr_r` Multi-Modal EB + Exact Closed-Form `B3` Subset-Marginalized Permanent + Novel3_PB ---
-            if lay == "singleton_m1":
+            # --- M4_Clean: Active-Fold `tr_r` Degree-Binned EB + Exact Closed-Form `B3` Subset-Marginalized Permanent + Novel3_PB ---
+            if lay == "singleton_m1" and Su_m3 is not None and Mh_m3 is not None and pr_m3 is not None:
                 Su_m4, Mh_m4, pr_m4 = Su_m3, Mh_m3, pr_m3
             else:
-                Su_m4, G_m4, w_m4 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_f, gamma_m18_f, gamma_part_b3_f, is_lean=False)
+                Su_m4, G_m4, w_m4 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
                 Mh_m4 = _run_hodge(tpk, Su_m4, w_m4, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_m4, psi_scale_b3=best_psi_f, use_absent_twins=True)
                 pr_m4 = dec_cln_f.decode(Mh_m4, Su_m4, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
             score_and_log("M4_Clean_ActiveFoldEB_ExactB3_Hero_PB", lay, test_df, pr_m4, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M4b_Clean: Polytope-Preserving Cluster-Constant Convex Hybrid `0.5 * M_B3 + 0.5 * M_LOOEM` (`0` new DP!) ---
-            if lay == "singleton_m1":
-                pr_m4b = pr_m4
-            else:
-                Mh_hyb = 0.5 * Mh_m4 + 0.5 * Mh_m3
-                Su_hyb = 0.5 * Su_m4 + 0.5 * Su_m3
-                pr_m4b = dec_cln_f.decode(Mh_hyb, Su_hyb, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
-            score_and_log("M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB", lay, test_df, pr_m4b, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
+            if "M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB" in model_names and Mh_m3 is not None and Su_m3 is not None:
+                if lay == "singleton_m1":
+                    pr_m4b = pr_m4
+                else:
+                    Mh_hyb = 0.5 * Mh_m4 + 0.5 * Mh_m3
+                    Su_hyb = 0.5 * Su_m4 + 0.5 * Su_m3
+                    pr_m4b = dec_cln_f.decode(Mh_hyb, Su_hyb, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
+                score_and_log("M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB", lay, test_df, pr_m4b, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
             # --- M5_Clean: Practical `< 12 GB` Single-T4 Deployable Lean Triad (100% Zero-Hidden-Peer + Exact B3 + EB!) ---
-            Su_m5, G_m5, w_m5 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_l, gamma_m18_l, gamma_part_b3_l, is_lean=True)
+            Su_m5, G_m5, w_m5 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_l, gamma_m18_b3_l, gamma_part_b3_l, is_lean=True)
             Mh_m5 = _run_hodge(tpk, Su_m5, w_m5, pair_specs_cln_l, th_cln_l, True, False, True, G_by_m_b3=G_m5, psi_scale_b3=best_psi_l, use_absent_twins=True)
             pr_m5 = dec_cln_l.decode(Mh_m5, Su_m5, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
             score_and_log("M5_Clean_Practical_LeanTriad_Under12GB_ExactB3", lay, test_df, pr_m5, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-        if (rot_i + 1) % 5 == 0 or rot_i == 0:
+        stage_timings_tot["step_f_outer_eval_sec"] += time.perf_counter() - t_mark
+
+        if (rot_i + 1) % 5 == 0 or rot_i == 0 or len(rot20_splits) <= 5:
             b18_c0 = prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"]["full_m18"][-1]["ba_pct"]
             b18_4 = prim_records["M4_Clean_ActiveFoldEB_ExactB3_Hero_PB"]["full_m18"][-1]["ba_pct"]
             bu_c0 = prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"]["uneven_m4_16"][-1]["ba_pct"]
-            bu_1 = prim_records["M1_Clean_Affine_LOO_EM_SubsetFWL_Only"]["uneven_m4_16"][-1]["ba_pct"]
-            bu_2 = prim_records["M2_Clean_ExactB3_AffineOpenPool_Only"]["uneven_m4_16"][-1]["ba_pct"]
-            bu_3 = prim_records["M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB"]["uneven_m4_16"][-1]["ba_pct"]
+            bu_3 = (
+                prim_records["M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB"]["uneven_m4_16"][-1]["ba_pct"]
+                if "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB" in prim_records
+                else 0.0
+            )
             bu_4 = prim_records["M4_Clean_ActiveFoldEB_ExactB3_Hero_PB"]["uneven_m4_16"][-1]["ba_pct"]
             b1_c0 = prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"]["singleton_m1"][-1]["ba_pct"]
             b1_4 = prim_records["M4_Clean_ActiveFoldEB_ExactB3_Hero_PB"]["singleton_m1"][-1]["ba_pct"]
+            m1_558 = paired_m1_all558_controls["C5_StageM_Full_Pointwise_Simplex_MAP"][-1]
             print(
-                f"  [Rot {rot_i+1:02d}/20 (seed={r_seed:3d}, {time.time()-ts_r:4.1f}s)] "
+                f"  [Rot {rot_i+1:02d}/{len(rot20_splits)} (seed={r_seed:3d}, {time.perf_counter()-ts_r-t_parity_pause:5.2f}s)] "
                 f"m=18: {b18_c0:5.2f}->{b18_4:5.2f}% | "
-                f"Unv: C0={bu_c0:5.2f} EM={bu_1:5.2f} B3={bu_2:5.2f} EB+EM={bu_3:5.2f} EB+B3={bu_4:5.2f}% | "
-                f"m=1: {b1_c0:5.2f}->{b1_4:5.2f}%",
+                f"Unv: C0={bu_c0:5.2f} EB+EM={bu_3:5.2f} EB+B3={bu_4:5.2f}% | "
+                f"m=1(31r): {b1_c0:5.2f}->{b1_4:5.2f}% | m=1(558r MAP): {m1_558:5.2f}%",
                 flush=True,
             )
 
+        eb_eval_caches.clear()
+        eb_models_common.clear()
+        eb_models_full.clear()
+        eb_models_lean.clear()
+        aff_deb.clear()
+        qwen4_dom_pack.clear()
+        if bert_dom_pack is not None:
+            bert_dom_pack.clear()
+        ep_dom_packs.clear()
         del (
-            eb_models_common, eb_models_full, eb_models_lean, aff_deb,
+            _extract_test_pack, _predict_eb_sing_cached, _predict_eb_looem, _predict_eb_exact_b3,
+            _compute_affine_exact_b3, _compute_affine_looem_clean, _build_absent_twin_list,
+            _run_hodge, _fuse_clean_eb_looem, _fuse_clean_eb_exact_b3,
+            eb_models_common, eb_models_full, eb_models_lean, eb_eval_caches, aff_deb,
+            qwen4_dom_pack, bert_dom_pack, ep_dom_packs,
             opt_leg, opt_cln_f, opt_cln_l, dec_leg, dec_cln0, dec_cln_f, dec_cln_l,
             tpk_va_m18, tpk_va_unv,
         )
         gc.collect()
 
     clade_and_twin_diagnostics: Dict[str, Any] = {}
-    for m_n in (
-        "M0_Clean_ZeroHiddenPeer_NaiveFWL",
-        "M1_Clean_Affine_LOO_EM_SubsetFWL_Only",
-        "M2_Clean_ExactB3_AffineOpenPool_Only",
-        "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB",
-        "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB",
-        "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3",
-    ):
+    for m_n in model_names:
+        if m_n == "M0_Legacy_WithPrebaked_Ref":
+            continue
         clade_and_twin_diagnostics[m_n] = {}
         for lay in ("full_m18", "uneven_m4_16", "sparse_m6", "singleton_m1"):
             cm = conf_mats[m_n][lay]
@@ -2534,24 +2968,84 @@ def main() -> None:
 
     mean_gammas = {
         k_g: round(float(np.mean([r[k_g] for r in rot_telemetry])), 4)
-        for k_g in ("gamma_sing_full", "gamma_m18_full", "gamma_part_full", "gamma_part_b3_full", "gamma_sing_lean", "gamma_m18_lean", "gamma_part_lean", "gamma_part_b3_lean", "b3_psi_scale_full", "b3_psi_scale_lean", "mean_affine_eta_b")
+        for k_g in (
+            "gamma_sing_full", "gamma_m18_full", "gamma_part_full", "gamma_m18_b3_full", "gamma_part_b3_full",
+            "m3_beta_attn_full", "m3_n_em_iters_full",
+            "gamma_sing_lean", "gamma_m18_lean", "gamma_part_lean", "gamma_m18_b3_lean", "gamma_part_b3_lean",
+            "b3_psi_scale_full", "b3_psi_scale_lean", "mean_affine_eta_b",
+        )
+    }
+    mean_op_w_sing = {
+        t: round(float(np.mean([r["op_sing_weights_full"][t] for r in rot_telemetry])), 4)
+        for t in rot_telemetry[0]["op_sing_weights_full"]
     }
     mean_eb_w_sing = {
         t: round(float(np.mean([r["eb_weights_sing_full"][t] for r in rot_telemetry])), 4)
         for t in rot_telemetry[0]["eb_weights_sing_full"]
+    }
+    mean_eb_w_m2_6 = {
+        t: round(float(np.mean([r["eb_weights_m2_6_full"][t] for r in rot_telemetry])), 4)
+        for t in rot_telemetry[0]["eb_weights_m2_6_full"]
+    }
+    mean_eb_w_m7_12 = {
+        t: round(float(np.mean([r["eb_weights_m7_12_full"][t] for r in rot_telemetry])), 4)
+        for t in rot_telemetry[0]["eb_weights_m7_12_full"]
     }
     mean_eb_w_grp = {
         t: round(float(np.mean([r["eb_weights_grp_full"][t] for r in rot_telemetry])), 4)
         for t in rot_telemetry[0]["eb_weights_grp_full"]
     }
 
+    paired_m1_all558_summary = {
+        k_c: {
+            "n_rotations": len(vals),
+            "mean_ba_pct": round(float(np.mean(vals)), 2),
+            "sd_ba_pct": round(float(np.std(vals, ddof=1 if len(vals) > 1 else 0)), 2),
+        }
+        for k_c, vals in paired_m1_all558_controls.items()
+        if len(vals) > 0
+    }
+
+    paired_lifts: Dict[str, Any] = {}
+    lift_pairs = [
+        ("CodexP0_HiddenPeer_Inflation_Legacy_vs_Clean0", "M0_Legacy_WithPrebaked_Ref", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M1_AffineLOOEM_vs_M0_Clean", "M1_Clean_Affine_LOO_EM_SubsetFWL_Only", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M2_ExactB3_OpenPool_vs_M0_Clean", "M2_Clean_ExactB3_AffineOpenPool_Only", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M2_ExactB3_vs_M1_IterativeLOOEM_OpenPoolOnly", "M2_Clean_ExactB3_AffineOpenPool_Only", "M1_Clean_Affine_LOO_EM_SubsetFWL_Only"),
+        ("M3_EB_IterativeLOOEM_vs_M0_Clean", "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M4_EB_ExactB3_Hero_vs_M0_Clean", "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M4_ExactB3_vs_M3_IterativeLOOEM_FullEB", "M4_Clean_ActiveFoldEB_ExactB3_Hero_PB", "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB"),
+        ("M4b_Hybrid_vs_M0_Clean", "M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+        ("M5_LeanTriad_Under12GB_vs_M0_Clean", "M5_Clean_Practical_LeanTriad_Under12GB_ExactB3", "M0_Clean_ZeroHiddenPeer_NaiveFWL"),
+    ]
+    for l_name, m_new, m_ref in lift_pairs:
+        if m_new in prim_records and m_ref in prim_records:
+            paired_lifts[l_name] = {lay: _paired_delta_stats(prim_records[m_new][lay], prim_records[m_ref][lay]) for lay in KAGGLE_LAYOUTS}
+
+    n_rots_done = max(len(rot20_splits), 1)
+    timing_breakdown = {
+        **{k_t: round(v_t, 2) for k_t, v_t in stage_timings_tot.items()},
+        "per_rotation_mean_sec": round(sum(stage_timings_tot.values()) / float(n_rots_done), 2),
+        "dp_kernel_telemetry": {
+            "backend": str(DP_TELEMETRY["backend"]),
+            "calls": int(DP_TELEMETRY["calls"]),
+            "groups_solved": int(DP_TELEMETRY["groups_solved"]),
+            "transitions": int(DP_TELEMETRY["transitions"]),
+            "dp_total_sec": round(float(DP_TELEMETRY["elapsed_sec"]), 3),
+            "dp_per_rot_sec": round(float(DP_TELEMETRY["elapsed_sec"]) / float(n_rots_done), 3),
+        },
+        "live_dp_numerical_equivalence": live_dp_parity_checks,
+    }
+
     ws_end, peak_end = get_memory_mb()
     summary = {
-        "stage": "Stage M — Codex-P0-Clean Exact B3 Subset Marginalization vs Iterative LOO-EM-Subset-FWL & Active-Fold Multi-Modal EB",
+        "stage": "Stage M — Codex-P0-Clean Exact B3 Subset Marginalization vs Aligned LOO-EM & Degree-Binned Multi-Modal EB",
+        "eval_mode": eval_mode,
         "contract": "Exact Kaggle shuffled test_df[['id', 'text']] -> submission_df[['id', 'model']], 0 prompt_id input, 0 seed=42 tr55 leak, 0 hidden-peer prebaked leak on Clean models",
-        "n_rotations": len(ROTATION_SEEDS),
-        "rotation_seeds": ROTATION_SEEDS,
+        "n_rotations": len(active_rot_seeds),
+        "rotation_seeds": active_rot_seeds,
         "self_tests": self_test_report,
+        "timing_and_dp_telemetry": timing_breakdown,
         "auto_plugged_artifacts": {
             "stage_k_compact_reader": bool(has_sk_reader),
             "stage_l_full270k_h100_unary": bool(has_sl_h100 and S_sl_h100_2699 is not None),
@@ -2559,52 +3053,19 @@ def main() -> None:
             "extra_stage_m_openpool_packs": [ep["tag"] for ep in extra_openpool_packs],
         },
         "dummy_and_singleton_safety": dummy_safety,
+        "paired_all558_independent_singleton_m1": paired_m1_all558_summary,
         "models": {
             m_n: {lay: summarize_layout_records(prim_records[m_n][lay]) for lay in KAGGLE_LAYOUTS}
             for m_n in model_names
         },
-        "paired_lifts_20rot": {
-            "CodexP0_HiddenPeer_Inflation_Legacy_vs_Clean0": {
-                lay: _paired_delta_stats(prim_records["M0_Legacy_WithPrebaked_Ref"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M1_AffineLOOEM_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M1_Clean_Affine_LOO_EM_SubsetFWL_Only"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M2_ExactB3_OpenPool_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M2_Clean_ExactB3_AffineOpenPool_Only"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M2_ExactB3_vs_M1_IterativeLOOEM_OpenPoolOnly": {
-                lay: _paired_delta_stats(prim_records["M2_Clean_ExactB3_AffineOpenPool_Only"][lay], prim_records["M1_Clean_Affine_LOO_EM_SubsetFWL_Only"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M3_EB_IterativeLOOEM_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M4_EB_ExactB3_Hero_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M4_Clean_ActiveFoldEB_ExactB3_Hero_PB"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M4_ExactB3_vs_M3_IterativeLOOEM_FullEB": {
-                lay: _paired_delta_stats(prim_records["M4_Clean_ActiveFoldEB_ExactB3_Hero_PB"][lay], prim_records["M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M4b_Hybrid_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-            "M5_LeanTriad_Under12GB_vs_M0_Clean": {
-                lay: _paired_delta_stats(prim_records["M5_Clean_Practical_LeanTriad_Under12GB_ExactB3"][lay], prim_records["M0_Clean_ZeroHiddenPeer_NaiveFWL"][lay])
-                for lay in KAGGLE_LAYOUTS
-            },
-        },
+        "paired_lifts_20rot": paired_lifts,
         "mean_learned_stage_m_parameters": {
             "shrinkage_gammas_psi_and_eta_b": mean_gammas,
+            "pointwise_op_plus_dom_simplex_weights": mean_op_w_sing,
             "eb_modality_simplex_weights_singleton_m1": mean_eb_w_sing,
-            "eb_modality_simplex_weights_group_m2_18": mean_eb_w_grp,
+            "eb_modality_simplex_weights_m2_6": mean_eb_w_m2_6,
+            "eb_modality_simplex_weights_m7_12": mean_eb_w_m7_12,
+            "eb_modality_simplex_weights_m13_18": mean_eb_w_grp,
         },
         "clade_and_twin_diagnostics_20rot": clade_and_twin_diagnostics,
         "per_rotation_telemetry": rot_telemetry,
@@ -2613,14 +3074,16 @@ def main() -> None:
         "primary_eval_elapsed_sec": round(time.time() - t_prim, 2),
     }
 
-    # Save summary JSON BEFORE any memory assertion (`#261a`)!
-    out_json = os.path.join(res_dir, "stage_m_90pct_breakthrough_summary.json")
+    # Save summary JSON BEFORE any memory assertion (`#261a`; separate `_dev` filename so dev smoke runs never clobber 20-rot research summary)!
+    is_partial_or_dev = (eval_mode != "research") or (len(active_rot_seeds) != len(ROTATION_SEEDS))
+    out_fname = "stage_m_90pct_breakthrough_dev_summary.json" if is_partial_or_dev else "stage_m_90pct_breakthrough_summary.json"
+    out_json = os.path.join(res_dir, out_fname)
     os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as fj:
         json.dump(summary, fj, indent=2)
 
     print("\n" + "=" * 120, flush=True)
-    print("STAGE M 20-ROTATION CODEX-P0-CLEAN MACRO BALANCED ACCURACY (EXACT B3 vs LOO-EM HEAD-TO-HEAD, ZERO seed=42 LEAK)", flush=True)
+    print(f"STAGE M {len(active_rot_seeds)}-ROTATION CODEX-P0-CLEAN MACRO BALANCED ACCURACY (mode={eval_mode}, dp={DP_TELEMETRY['backend']})", flush=True)
     print("=" * 120, flush=True)
     hdr = f"{'Model':<52} | {'m=18':>8} | {'Uneven':>8} | {'m=12':>8} | {'m=6':>8} | {'m=1':>8}"
     print(hdr, flush=True)
@@ -2637,12 +3100,14 @@ def main() -> None:
             flush=True,
         )
     print("-" * len(hdr), flush=True)
+    print(f"Paired All-558 Independent |G|=1 Controls: { {k: v['mean_ba_pct'] for k, v in paired_m1_all558_summary.items()} }", flush=True)
+    print(f"Pointwise OP+Dom Simplex (m=1): {mean_op_w_sing}", flush=True)
     print(f"Learned Mean Gammas & Psi: {mean_gammas}", flush=True)
-    print(f"EB Modality Weights (m=1): {mean_eb_w_sing}", flush=True)
-    print(f"EB Modality Weights (m>=2): {mean_eb_w_grp}", flush=True)
-    print(f"Saved: {out_json} | PeakWorkingSet={peak_end:.1f} MB | Elapsed={summary['elapsed_sec']:.1f}s", flush=True)
-    assert dummy_safety["dummy_1row_passes"] == len(ROTATION_SEEDS)
-    assert dummy_safety["dummy_3rows_passes"] == len(ROTATION_SEEDS)
+    print(f"EB Modality Weights (m=1 | 2..6 | 13..18): m1={mean_eb_w_sing} | m2_6={mean_eb_w_m2_6} | m13_18={mean_eb_w_grp}", flush=True)
+    print(f"Timing & DP Parity: {timing_breakdown}", flush=True)
+    print(f"Saved: {out_json} | PeakWorkingSet={peak_end:.1f} MB | Elapsed={summary['elapsed_sec']:.1f}s ({summary['primary_eval_elapsed_sec']/float(n_rots_done):.2f}s/rot)", flush=True)
+    assert dummy_safety["dummy_1row_passes"] == len(active_rot_seeds)
+    assert dummy_safety["dummy_3rows_passes"] == len(active_rot_seeds)
     assert peak_end == 0.0 or peak_end < 480.0, f"Peak WorkingSet exceeded 480 MB budget: {peak_end:.1f} MB"
 
 

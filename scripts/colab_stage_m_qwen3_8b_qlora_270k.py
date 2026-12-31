@@ -1,27 +1,38 @@
 """
-Stage M — `Qwen3-8B-Base` 4-Bit NF4 `rsLoRA` Open-Pool Voice Reader (`#404` P0 Redesign)
-========================================================================================
-Implements all 5 P0 repairs from `#404` / `docs/CODEX_COURSE_CORRECTION_CONSULTATION.md` (Sections 3–4):
-  1. **P0 Atomic Coverage & Nonfinite Retry**: `visited_mask`, `row_margins`, `C_live`, and `sched.step()`
-     commit ONLY when every microbatch of the effective batch is finite AND `scaler.step` executes without
-     overflow; tracks separate `nan_skips`, `overflow_skips`, `oom_retries` counters.
-  2. **P0 Durable Atomic Resume (`--ckpt-minutes 20`, `--ckpt-dir`)**: Saves full atomic checkpoint
-     (temp file + `os.replace`: trainable weights, optimizer, scheduler, scaler, RNG states, visitation,
-     counters, slice/batch cursor) by wall-clock interval AND slice end to Drive or local cache.
-  3. **P0 3-Way Prompt-Disjoint Open-Pool Partition (`90% train / 7% head_fit / 3% val`)**:
-     `head_fit` & `val` prompts NEVER enter SGD (`0` leakage!). Exact FWL normal equations in Mirror-PLDA,
-     rank-capped QDA (`r <= 17`, `np.linalg.matrix_rank` safe), renamed `stage_m_spow75_unit_l2_rows`,
-     and versioned `reader_manifest.json` (`schema_version="stage_m_v1"`).
-  4. **P0 Clean Objective (`Reader A/B`, 100% CE Default, Selective Forward Hooks)**:
-     - `--pool-mode reader_b` (default) uses selective forward hooks on `[L_{2/3}, L_{5/6}]` +
-       `out.last_hidden_state` (`output_hidden_states=False`, saving `2.6–5.2 GiB` VRAM!), independently
-       projected normalized `[v_last; v_mean; v_att] -> LN -> Linear` + learned regularized cosine residual.
-     - `--loss-mode ce` (default, `label_smoothing=0.015`, `--hard-mining-rounds 0` default) + fixed
-       `fam_lut = torch.full((18,), -100)` when `--loss-mode full` is enabled.
-     - `r=16, lora_alpha=24` (`rsLoRA`), `lr_lora=6e-5`, `lr_head=2e-4`, T4 `micro_bs=2, eff_bs=64, eval_bs=4,
-       max_tr_l=320`, `70/10/10/10` natural/open/interior/close byte-preserving crop, pinned `Qwen/Qwen3-8B-Base`.
-  5. **Bounded T4 Pilot (`--pilot-rows`) + Reload Parity**: Logs `pass/s`, `non_pad_tok/s`, peak VRAM,
-     quartile BA (`Q1..Q4`), and verifies serialized adapter + head + `openpool_multiview_head.npz` reload parity!
+Stage M — `Qwen3-8B-Base` 4-Bit NF4 `rsLoRA` Open-Pool Voice Reader (`#404` + `#425` Phase-0 Hardened)
+=======================================================================================================
+Implements all `#404` P0 architecture designs AND all `#424`/`#425` (`docs/STAGE_M_MASTER_TRAINING_PLAN.md`)
+Phase-0 release-blocker repairs (`P0-R1..P0-R8`):
+  1. **`P0-R1` Hard Retry-Exhaustion Guard**: `execute_atomic_salami_stage` saves uncommitted cursor
+     `(s_idx, b_idx)` and raises `RuntimeError` immediately if `max_batch_retries` is exhausted (never
+     advances to `b_idx + 1` or silently skips uncommitted rows).
+  2. **`P0-R2` Zero Untrained Neural `P28` Blend in CE Mode**: Under `--loss-mode ce`, `pair_lin` receives
+     zero gradient, so neural `P28` blend weight is strictly `0.0` (`1.0 * fit_res["P_comp_28"]`) both
+     online and in `openpool_multiview_head.npz`.
+  3. **`P0-R3 / P0-R4 / P0-R7` Strict Reload Parity (`< 1e-4`, `min_cos > 0.999`) & Explicit Key/Ref Hygiene**:
+     - Clears `st.opt = st.sched = st.scaler = None` before post-training extraction and `st.model = None; del st`
+       before fresh-model reload so `AtomicTrainState` retains zero GPU references (`#424` Precision 1).
+     - Casts `prepare_model_for_kbit_training`-upcast non-4bit `fp32` base buffers/weights (`embed_tokens` +
+       `Qwen3RMSNorm`) back to `amp_dtype` via `align_causal_reader_inference_dtypes_` before reference/corpus
+       extraction (`#424` Precision 2).
+     - Verifies exact non-base head & PEFT `lora_` key sets via `verify_and_load_head_and_adapter_keys`
+       (no blind `strict=False`) and enforces `max_abs_diff < 1e-4` AND `min_row_cosine > 0.999`.
+  4. **`P0-R5` BF16 Grad-Norm Finiteness Gate**: Checks `bool(tm.isfinite(grad_norm))` from `clip_grad_norm_`
+     before stepping optimizer (critical on BF16 L4/A100 where `GradScaler` is disabled).
+  5. **Exact Within-Subset FWL Residual & Session-Delta Resume `pass/s`**:
+     - `_solve_exact_fwl_centroids` computes `res_e = Xt - (mu_cls[yw] - M_gmean[pw])` matching
+       `stage_m_set_transformer_and_domain_adapt.py:137-141`.
+     - Slice-end telemetry divides session deltas `(st.rows_committed - init_committed)` by session elapsed time.
+  6. **`P0-R6 / P0-R8` Immutable `data_manifest.json`, 2-Gen Atomic Checkpoints, `65/35` Long-Window Sampling & CLI**:
+     - Pins & verifies `data_manifest.json` (`raw_parquet_sha256`, `purified_parquet_sha256`, `clean_row_count`,
+       `class_counts`, all `153` unordered pair co-occurrences, `split_membership_hashes`; fail-closed on mismatch).
+     - Retains 2 verified atomic checkpoint generations (`ckpt.pt` + `ckpt.pt.prev`) with `run_id`,
+       `dataset_fingerprint`, `partition_fingerprint`, `training_config_hash`, `base_revision`, `tokenizer_revision`
+       (`manifest_revision: 2`).
+     - Tokenizes training passages without truncation and samples opening (`p=0.65`) / closing (`p=0.35`) windows
+       when `len(seq) > max_train_len`, matching `0.65 * head + 0.35 * tail` inference.
+     - Supports `--offline-only`, `--eval-bs`, `--micro-bs`, `--max-tr-l`, `--run-id`, `--require-drive`,
+       `--data-manifest`, explicit CPU+CUDA RNG seeding, and `qwen3_4b` in `BACKBONE_CATALOG`.
 """
 from __future__ import annotations
 
@@ -34,6 +45,8 @@ import hashlib
 import json
 import math
 import os
+import pickle
+import random
 import re
 import sys
 import time
@@ -97,6 +110,11 @@ INTRA_28_PAIRS: Tuple[Tuple[int, int], ...] = tuple(
 )
 assert len(INTRA_28_PAIRS) == 28
 
+ALL_153_UNORDERED_PAIRS: Tuple[Tuple[int, int], ...] = tuple(
+    (a, b) for a in range(len(SORTED_18_MODELS)) for b in range(a + 1, len(SORTED_18_MODELS))
+)
+assert len(ALL_153_UNORDERED_PAIRS) == 153
+
 BACKBONE_CATALOG: Dict[str, Dict[str, Any]] = {
     "qwen3_8b": {
         "pinned_repo": "Qwen/Qwen3-8B-Base",
@@ -106,6 +124,15 @@ BACKBONE_CATALOG: Dict[str, Dict[str, Any]] = {
         "lora_alpha": 24,
         "lr_lora": 6.0e-5,
         "lr_head": 2.0e-4,
+    },
+    "qwen3_4b": {
+        "pinned_repo": "Qwen/Qwen3-4B-Base",
+        "fallback_repos": ("Qwen/Qwen3-4B",),
+        "out_stem": "stage_m_qwen3_4b_qlora",
+        "lora_r": 16,
+        "lora_alpha": 24,
+        "lr_lora": 7.5e-5,
+        "lr_head": 2.2e-4,
     },
     "qwen25_14b": {
         "pinned_repo": "Qwen/Qwen2.5-14B",
@@ -129,8 +156,41 @@ BACKBONE_CATALOG: Dict[str, Dict[str, Any]] = {
 
 
 # =============================================================================
-# 1. Pure-NumPy Utilities, 70/10/10/10 Byte-Preserving Crops & 3-Way Partition
+# 1. Seeding, Hashing, 70/10/10/10 + 65/35 Cropping, Manifest & 3-Way Partition
 # =============================================================================
+
+def seed_everything_deterministic(seed: int, torch_mod: Any = None) -> None:
+    """Explicit CPU + NumPy + CUDA RNG seeding (`#425` Item 6e)."""
+    s_int = int(seed)
+    random.seed(s_int)
+    np.random.seed(s_int % (2**32 - 1))
+    tm = torch_mod if torch_mod is not None else (torch if HAS_TORCH else None)
+    if tm is not None and hasattr(tm, "manual_seed"):
+        tm.manual_seed(s_int)
+        if hasattr(tm, "cuda") and hasattr(tm.cuda, "is_available") and tm.cuda.is_available():
+            if hasattr(tm.cuda, "manual_seed_all"):
+                tm.cuda.manual_seed_all(s_int)
+
+
+def canonical_json_sha256(obj: Any) -> str:
+    blob = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def compute_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fb:
+        while True:
+            chunk = fb.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_training_config_hash(cfg: Dict[str, Any]) -> str:
+    return canonical_json_sha256(cfg)
+
 
 def normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text).strip().lower())
@@ -168,6 +228,25 @@ def maybe_byte_preserving_crop_70_10_10_10(
         st_w = int(rng.integers(0, len(spans) - target_w + 1))
         return s[spans[st_w][0] : spans[st_w + target_w - 1][1]], "interior"
     return s[spans[len(spans) - target_w][0] :], "close"
+
+
+def sample_long_token_window_65_35(
+    seq: Sequence[int],
+    max_train_len: int,
+    rng: np.random.Generator,
+) -> Tuple[List[int], str]:
+    """
+    `#425` Item 6b / Plan Section 3.4: For tokenized passages exceeding `max_train_len`,
+    sample the opening window with `p = 0.65` and the closing window with `p = 0.35`,
+    aligning training exposure with `0.65 * head(384) + 0.35 * tail(384)` inference.
+    """
+    m_len = max(1, int(max_train_len))
+    s_list = list(seq)
+    if len(s_list) <= m_len:
+        return s_list, "full"
+    if float(rng.random()) < 0.65:
+        return s_list[:m_len], "head_65"
+    return s_list[-m_len:], "tail_35"
 
 
 def stage_m_spow75_unit_l2_rows(X: np.ndarray) -> np.ndarray:
@@ -302,6 +381,174 @@ def partition_open_pool_3way(
     }
 
 
+def build_or_verify_data_manifest(
+    manifest_path: str,
+    pool_pack: Dict[str, Any],
+    purified_parquet_path: Optional[str] = None,
+    raw_parquet_path: Optional[str] = None,
+    partition_seed: int = 202607,
+) -> Dict[str, Any]:
+    """
+    `#425` Item 6a / Plan Section 3.1: Pins & verifies immutable `data_manifest.json`
+    (`raw_parquet_sha256`, `purified_parquet_sha256`, `clean_row_count`, singleton vs
+    multi-model prompt counts, per-class counts, all `153` unordered pair co-occurrences,
+    and `split_membership_hashes`). Fails closed (`RuntimeError`) on any mismatch!
+    """
+    n_cls = len(SORTED_18_MODELS)
+    cls_counts_arr = np.zeros(n_cls, dtype=np.int64)
+    prompt_to_classes: Dict[str, List[int]] = defaultdict(list)
+    split_membership_hashes: Dict[str, str] = {}
+    partition_row_counts: Dict[str, int] = {}
+
+    def _hash_unique_pids(pids_seq: Sequence[str]) -> str:
+        uniq_sorted = sorted(set(str(p) for p in pids_seq))
+        return hashlib.sha256("\n".join(uniq_sorted).encode("utf-8")).hexdigest()[:16]
+
+    for sp in ("train", "head_fit", "val"):
+        sp_y = np.asarray(pool_pack[f"{sp}_y"], dtype=np.int64)
+        sp_p = [str(p) for p in pool_pack[f"{sp}_p"]]
+        partition_row_counts[sp] = int(len(sp_y))
+        if len(sp_y) > 0:
+            cls_counts_arr += np.bincount(sp_y, minlength=n_cls)
+        members = sorted((pid_s, int(yc)) for pid_s, yc in zip(sp_p, sp_y.tolist()))
+        split_membership_hashes[sp] = _hash_unique_pids(sp_p)
+        for pid_s, yc in members:
+            prompt_to_classes[pid_s].append(yc)
+
+    n_total_prompts = len(prompt_to_classes)
+    n_singleton_prompts = 0
+    n_multimodel_prompts = 0
+    pair_mat = np.zeros((n_cls, n_cls), dtype=np.int64)
+    for ms in prompt_to_classes.values():
+        uniq_m = sorted(set(ms))
+        if len(uniq_m) <= 1:
+            n_singleton_prompts += 1
+        else:
+            n_multimodel_prompts += 1
+            for i_a in range(len(uniq_m)):
+                ca = uniq_m[i_a]
+                for i_b in range(i_a + 1, len(uniq_m)):
+                    pair_mat[ca, uniq_m[i_b]] += 1
+
+    class_counts = {SORTED_18_MODELS[c]: int(cls_counts_arr[c]) for c in range(n_cls)}
+    pair_cooc_153 = {
+        f"{SORTED_18_MODELS[ca]}__{SORTED_18_MODELS[cb]}": int(pair_mat[ca, cb])
+        for ca, cb in ALL_153_UNORDERED_PAIRS
+    }
+
+    purified_sha = (
+        compute_file_sha256(purified_parquet_path)
+        if (purified_parquet_path and os.path.exists(purified_parquet_path))
+        else None
+    )
+    raw_sha = (
+        compute_file_sha256(raw_parquet_path)
+        if (raw_parquet_path and os.path.exists(raw_parquet_path))
+        else None
+    )
+
+    clean_row_count = int(pool_pack["n_total_clean"])
+    dataset_fp = canonical_json_sha256({
+        "purified_parquet_sha256": purified_sha,
+        "clean_row_count": clean_row_count,
+        "class_counts": class_counts,
+        "unordered_pair_cooccurrence_153": pair_cooc_153,
+    })
+    partition_fp = hashlib.sha256(
+        (
+            f"disjoint90_7_3|seed={int(partition_seed)}|"
+            f"{split_membership_hashes['train']}|{split_membership_hashes['head_fit']}|{split_membership_hashes['val']}"
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+
+    cur_manifest: Dict[str, Any] = {
+        "schema_version": "stage_m_data_manifest_v1",
+        "manifest_revision": 2,
+        "partition_seed": int(partition_seed),
+        "raw_parquet_sha256": raw_sha,
+        "purified_parquet_sha256": purified_sha,
+        "clean_row_count": clean_row_count,
+        "singleton_prompts": int(n_singleton_prompts),
+        "multi_model_prompts": int(n_multimodel_prompts),
+        "per_class_counts": class_counts,
+        "partition_row_counts": partition_row_counts,
+        "prompt_counts": {
+            "total": int(n_total_prompts),
+            "singleton": int(n_singleton_prompts),
+            "multimodel": int(n_multimodel_prompts),
+        },
+        "class_counts": class_counts,
+        "unordered_pair_cooccurrence_153": pair_cooc_153,
+        "split_membership_hashes": split_membership_hashes,
+        "dataset_fingerprint": dataset_fp,
+        "partition_fingerprint": partition_fp,
+    }
+
+    if manifest_path and os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as fm:
+            pinned = json.load(fm)
+        strict_fields = (
+            "clean_row_count",
+            "singleton_prompts",
+            "multi_model_prompts",
+            "per_class_counts",
+            "partition_row_counts",
+            "prompt_counts",
+            "class_counts",
+            "unordered_pair_cooccurrence_153",
+            "split_membership_hashes",
+            "partition_fingerprint",
+        )
+        needs_upgrade = False
+        for fk in strict_fields:
+            if fk in pinned and pinned[fk] is not None:
+                if pinned[fk] != cur_manifest.get(fk):
+                    raise RuntimeError(
+                        f"data_manifest.json mismatch on `{fk}`: pinned={pinned.get(fk)!r} vs current={cur_manifest.get(fk)!r}"
+                    )
+            else:
+                needs_upgrade = True
+        if pinned.get("purified_parquet_sha256") and purified_sha and pinned["purified_parquet_sha256"] != purified_sha:
+            raise RuntimeError(
+                f"data_manifest.json mismatch on `purified_parquet_sha256`: "
+                f"pinned={pinned['purified_parquet_sha256']} vs current={purified_sha}"
+            )
+        if pinned.get("raw_parquet_sha256") and raw_sha and pinned["raw_parquet_sha256"] != raw_sha:
+            raise RuntimeError(
+                f"data_manifest.json mismatch on `raw_parquet_sha256`: "
+                f"pinned={pinned['raw_parquet_sha256']} vs current={raw_sha}"
+            )
+        if not cur_manifest["raw_parquet_sha256"] and pinned.get("raw_parquet_sha256"):
+            cur_manifest["raw_parquet_sha256"] = pinned["raw_parquet_sha256"]
+        if not cur_manifest["purified_parquet_sha256"] and pinned.get("purified_parquet_sha256"):
+            cur_manifest["purified_parquet_sha256"] = pinned["purified_parquet_sha256"]
+            cur_manifest["dataset_fingerprint"] = canonical_json_sha256({
+                "purified_parquet_sha256": cur_manifest["purified_parquet_sha256"],
+                "clean_row_count": clean_row_count,
+                "class_counts": class_counts,
+                "unordered_pair_cooccurrence_153": pair_cooc_153,
+            })
+        elif pinned.get("dataset_fingerprint") and purified_sha and pinned["dataset_fingerprint"] != dataset_fp:
+            raise RuntimeError(
+                f"data_manifest.json mismatch on `dataset_fingerprint`: "
+                f"pinned={pinned['dataset_fingerprint']} vs current={dataset_fp}"
+            )
+        if needs_upgrade:
+            tmp_up = f"{manifest_path}.tmp.{os.getpid()}"
+            with open(tmp_up, "w", encoding="utf-8") as fm:
+                json.dump(cur_manifest, fm, indent=2, sort_keys=True)
+            os.replace(tmp_up, manifest_path)
+        return cur_manifest
+
+    if manifest_path:
+        os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
+        tmp_m = f"{manifest_path}.tmp.{os.getpid()}"
+        with open(tmp_m, "w", encoding="utf-8") as fm:
+            json.dump(cur_manifest, fm, indent=2, sort_keys=True)
+        os.replace(tmp_m, manifest_path)
+    return cur_manifest
+
+
 def build_train_salami_slices(
     pool_pack: Dict[str, Any],
     batch_size: int,
@@ -351,33 +598,52 @@ def build_train_salami_slices(
 
 def _solve_exact_fwl_centroids(
     Xc: np.ndarray, y: np.ndarray, p_inv: np.ndarray, n_classes: int = 18, lam: float = 1e-2
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
-    Exact Frisch-Waugh-Lovell normal equations (`#404` Item 3):
-      Y_tilde = M_P Y, X_tilde = M_P X => B_hat = (Y_tilde^T Y_tilde + lam * I)^{-1} (Y_tilde^T X_tilde).
+    Exact Frisch-Waugh-Lovell normal equations (`#404` Item 3) + repaired within-subset
+    noise residual (`#424`/`#425` Item 5):
+      Y_tilde = M_P Y, X_tilde = M_P X => B_hat = (Y_tilde^T Y_tilde + lam * I)^{-1} (Y_tilde^T X_tilde),
+      res_e   = (X_i - X_bar_g) - (mu_{y_i} - mu_bar_{S_g}).
     """
     N, D = Xc.shape
     p_cnt = np.bincount(p_inv)
     n_pg = len(p_cnt)
     p_sum_x = np.zeros((n_pg, D), dtype=np.float64)
     np.add.at(p_sum_x, p_inv, Xc)
-    p_mean_x = p_sum_x / np.maximum(p_cnt[:, None], 1.0)
+    p_mean_x = p_sum_x / np.maximum(p_cnt[:, None].astype(np.float64), 1.0)
     X_tilde = Xc - p_mean_x[p_inv]
+
+    multi_m = p_cnt[p_inv] >= 2
+    if not np.any(multi_m):
+        mu_cls = np.zeros((n_classes, D), dtype=np.float64)
+        for c in range(n_classes):
+            mc = y == c
+            if np.any(mc):
+                mu_cls[c] = np.mean(Xc[mc], axis=0)
+        mu_cls -= np.mean(mu_cls, axis=0, keepdims=True)
+        return mu_cls, Xc, y, Xc - mu_cls[y]
 
     Y_oh = np.zeros((N, n_classes), dtype=np.float64)
     Y_oh[np.arange(N), y] = 1.0
     p_sum_y = np.zeros((n_pg, n_classes), dtype=np.float64)
     np.add.at(p_sum_y, p_inv, Y_oh)
-    p_mean_y = p_sum_y / np.maximum(p_cnt[:, None], 1.0)
+    p_mean_y = p_sum_y / np.maximum(p_cnt[:, None].astype(np.float64), 1.0)
     Y_tilde = Y_oh - p_mean_y[p_inv]
 
-    multi_m = p_cnt[p_inv] >= 2
     Yt = Y_tilde[multi_m]
     Xt = X_tilde[multi_m]
+    yw = y[multi_m]
+    pw = p_inv[multi_m]
     G_y = Yt.T @ Yt + float(lam) * np.eye(n_classes, dtype=np.float64)
     mu_cls = solve(G_y, Yt.T @ Xt, assume_a="pos")
     mu_cls -= np.mean(mu_cls, axis=0, keepdims=True)
-    return mu_cls, Xt, y[multi_m]
+
+    M_row = mu_cls[yw]
+    M_gsum = np.zeros((n_pg, D), dtype=np.float64)
+    np.add.at(M_gsum, pw, M_row)
+    M_gmean = M_gsum / np.maximum(p_cnt[:, None].astype(np.float64), 1.0)
+    res_e = Xt - (M_row - M_gmean[pw])
+    return mu_cls, Xt, yw, res_e
 
 
 def fit_openpool_two_factor_mirror_plda_view(
@@ -396,8 +662,7 @@ def fit_openpool_two_factor_mirror_plda_view(
     p_cnt = np.bincount(p_inv_pool)
     n_pg = len(p_cnt)
 
-    mu_cls, Xw, yw = _solve_exact_fwl_centroids(Xc, y_pool, p_inv_pool, n_classes=n_classes)
-    res_e = Xw - mu_cls[yw]
+    mu_cls, Xw, _yw, res_e = _solve_exact_fwl_centroids(Xc, y_pool, p_inv_pool, n_classes=n_classes)
     dof_scale = float(len(Xw)) / float(max(len(Xw) - int(np.sum(p_cnt >= 2)), 1))
     S_E = ((res_e.T @ res_e) / float(max(len(Xw), 1))) * dof_scale
     tr_e = max(float(np.trace(S_E)) / float(D), 1e-5)
@@ -538,6 +803,28 @@ def predict_rank_capped_chernoff_qda(qda_pack: Dict[str, np.ndarray], Z_eval: np
         out[:, c] = -0.5 * (np.sum((diff @ prec_r[c]) * diff, axis=1) + logdet_r[c])
     out -= np.mean(out, axis=-1, keepdims=True)
     return out.astype(np.float32)
+
+
+def blend_stage_m_p28_predictions(
+    P28_plda: np.ndarray,
+    P28_neu: Optional[np.ndarray],
+    rms_p28_neu: float,
+    loss_mode: str,
+) -> Tuple[np.ndarray, float]:
+    """
+    `P0-R2`: Under `loss_mode == "ce"`, `pair_lin` receives zero gradient, so neural `P28`
+    blend weight MUST be `0.0` (`1.0 * P28_plda`). Under `loss_mode == "full"`, uses `0.55 / 0.45`.
+    """
+    P_plda_f32 = np.asarray(P28_plda, dtype=np.float32)
+    if str(loss_mode) == "ce" or P28_neu is None:
+        return P_plda_f32, 0.0
+    w_neu = 0.55
+    rms_safe = max(float(rms_p28_neu), 1e-4)
+    blended = (
+        w_neu * (np.asarray(P28_neu, dtype=np.float64) / rms_safe)
+        + (1.0 - w_neu) * P_plda_f32.astype(np.float64)
+    ).astype(np.float32)
+    return blended, w_neu
 
 
 def fit_openpool_multiview_head_on_disjoint_partition(
@@ -765,9 +1052,18 @@ def predict_openpool_multiview_from_pack(
         if fb_mask[kp]:
             P_28[:, kp] = (logits_fused[:, ca] - logits_fused[:, cb]) / fb_std[kp]
     P_28_f32 = P_28.astype(np.float32)
-    if P28_neu_eval is not None and "rms_p28_neu" in pack:
+
+    w_p28_neu = (
+        float(pack["neural_p28_weight"][0])
+        if "neural_p28_weight" in pack
+        else (0.55 if (P28_neu_eval is not None and "rms_p28_neu" in pack) else 0.0)
+    )
+    if P28_neu_eval is not None and w_p28_neu > 0.0 and "rms_p28_neu" in pack:
         rms_p28 = max(float(pack["rms_p28_neu"][0]), 1e-4)
-        P_28_ens = (0.55 * (P28_neu_eval.astype(np.float64) / rms_p28) + 0.45 * P_28_f32.astype(np.float64)).astype(np.float32)
+        P_28_ens = (
+            w_p28_neu * (P28_neu_eval.astype(np.float64) / rms_p28)
+            + (1.0 - w_p28_neu) * P_28_f32.astype(np.float64)
+        ).astype(np.float32)
     else:
         P_28_ens = P_28_f32
     return {
@@ -778,7 +1074,173 @@ def predict_openpool_multiview_from_pack(
 
 
 # =============================================================================
-# 3. PyTorch `Reader A` / `Reader B` (Selective Forward Hooks, `output_hidden_states=False`!)
+# 3. `P0-R3 / P0-R4 / P0-R7` Dtype Alignment, Explicit Key Verification & Reload Parity
+# =============================================================================
+
+def _is_4bit_quantized_tensor(t: Any) -> bool:
+    return hasattr(t, "quant_state") or t.__class__.__name__ == "Params4bit"
+
+
+def _is_floating_tensor(t: Any) -> bool:
+    if hasattr(t, "is_floating_point"):
+        return bool(t.is_floating_point())
+    dt = getattr(t, "dtype", None)
+    if dt is not None and hasattr(np, "issubdtype"):
+        try:
+            return bool(np.issubdtype(np.dtype(dt), np.floating))
+        except TypeError:
+            return "float" in str(dt).lower() or "bfloat" in str(dt).lower()
+    return False
+
+
+def align_causal_reader_inference_dtypes_(
+    reader_model: Any,
+    amp_dtype: Any,
+    float32_dtype: Any = None,
+) -> int:
+    """
+    `#424` Precision 2 / `P0-R3 / P0-R7`:
+    `prepare_model_for_kbit_training` upcasts non-4bit base *parameters* (`embed_tokens` +
+    all `Qwen3RMSNorm` weights) to `fp32` during training, whereas fresh reload loads those
+    parameters in `amp_dtype` (`fp16` on T4, `bf16` on L4/A100) while keeping RoPE buffers
+    (`rotary_emb.inv_freq`) in `fp32`. Casting live non-4bit, non-LoRA `base.*` floating
+    parameters (never buffers!) back to `amp_dtype` while keeping `lora_*` and custom head
+    parameters in `fp32` makes live extraction and fresh reload bit-aligned (`< 1e-4`).
+    """
+    base_obj = getattr(reader_model, "base", None)
+    if base_obj is not None and hasattr(base_obj, "gradient_checkpointing_disable"):
+        base_obj.gradient_checkpointing_disable()
+    f32_dt = float32_dtype if float32_dtype is not None else (torch.float32 if HAS_TORCH else np.float32)
+    n_cast = 0
+    iters: List[Tuple[str, Any]] = (
+        list(reader_model.named_parameters()) if hasattr(reader_model, "named_parameters") else []
+    )
+    for nm, ten in iters:
+        if ten is None or _is_4bit_quantized_tensor(ten) or not _is_floating_tensor(ten):
+            continue
+        target_dt = f32_dt if ((not nm.startswith("base.")) or ("lora_" in nm)) else amp_dtype
+        if target_dt is not None and getattr(ten, "dtype", None) != target_dt:
+            if hasattr(ten, "data") and hasattr(ten.data, "to"):
+                ten.data = ten.data.to(dtype=target_dt)
+            elif hasattr(ten, "to"):
+                ten.to(target_dt)
+            n_cast += 1
+    return n_cast
+
+
+def _canonical_lora_key_suffix(key: str) -> str:
+    s = str(key)
+    if s.startswith("base."):
+        s = s[len("base.") :]
+    s = s.replace(".default.weight", ".weight")
+    for pref in ("base_model.model.model.", "base_model.model.", "model.model.", "model."):
+        if s.startswith(pref):
+            s = s[len(pref) :]
+            break
+    return s
+
+
+def extract_non_base_head_state_dict(reader_model: Any) -> Dict[str, Any]:
+    return {
+        k: (v.detach().cpu() if hasattr(v, "detach") else np.array(v, copy=True))
+        for k, v in reader_model.state_dict().items()
+        if not k.startswith("base.")
+    }
+
+
+def extract_peft_lora_key_list(reader_model: Any) -> List[str]:
+    base_obj = getattr(reader_model, "base", None)
+    if base_obj is None or not hasattr(base_obj, "state_dict"):
+        return []
+    return sorted(k for k in base_obj.state_dict().keys() if "lora_" in k)
+
+
+def verify_and_load_head_and_adapter_keys(
+    reader_model: Any,
+    head_sd: Dict[str, Any],
+    expected_lora_keys: Optional[Sequence[str]] = None,
+) -> Dict[str, int]:
+    """
+    `P0-R4 / P0-R7`: Explicit fail-closed verification of ALL non-base custom head keys/shapes
+    AND all PEFT `lora_` adapter keys (zero blind `strict=False`!).
+    """
+    full_sd = reader_model.state_dict()
+    expected_head_keys = {k for k in full_sd.keys() if not k.startswith("base.")}
+    actual_head_keys = set(head_sd.keys())
+    if actual_head_keys != expected_head_keys:
+        missing_h = sorted(expected_head_keys - actual_head_keys)
+        unexpected_h = sorted(actual_head_keys - expected_head_keys)
+        raise RuntimeError(
+            f"Custom head state_dict key mismatch! missing={missing_h}, unexpected={unexpected_h}"
+        )
+    for k in sorted(expected_head_keys):
+        src_t = head_sd[k]
+        dst_t = full_sd[k]
+        if tuple(src_t.shape) != tuple(dst_t.shape):
+            raise RuntimeError(f"Custom head tensor `{k}` shape mismatch: saved={src_t.shape} vs model={dst_t.shape}")
+
+    named_p = dict(reader_model.named_parameters()) if hasattr(reader_model, "named_parameters") else {}
+    named_b = dict(reader_model.named_buffers()) if hasattr(reader_model, "named_buffers") else {}
+    loaded_h = 0
+    for k in sorted(expected_head_keys):
+        src_t = head_sd[k]
+        target = named_p.get(k, named_b.get(k))
+        if target is not None and hasattr(target, "data") and hasattr(target.data, "copy_"):
+            target.data.copy_(src_t.to(device=target.device, dtype=target.dtype) if hasattr(src_t, "to") else src_t)
+            loaded_h += 1
+        elif hasattr(dst_t := full_sd[k], "copy_"):
+            dst_t.copy_(src_t)
+            loaded_h += 1
+        elif isinstance(full_sd[k], np.ndarray):
+            full_sd[k][...] = np.asarray(src_t)
+            loaded_h += 1
+    if loaded_h != len(expected_head_keys):
+        raise RuntimeError(f"Loaded only {loaded_h}/{len(expected_head_keys)} custom head tensors!")
+
+    live_lora_keys = extract_peft_lora_key_list(reader_model)
+    if len(live_lora_keys) == 0:
+        raise RuntimeError("Reloaded PEFT base model contains 0 `lora_` adapter tensors!")
+    if expected_lora_keys is not None:
+        exp_canon = sorted(_canonical_lora_key_suffix(k) for k in expected_lora_keys)
+        got_canon = sorted(_canonical_lora_key_suffix(k) for k in live_lora_keys)
+        if got_canon != exp_canon:
+            miss_l = sorted(set(exp_canon) - set(got_canon))[:10]
+            unexp_l = sorted(set(got_canon) - set(exp_canon))[:10]
+            raise RuntimeError(
+                f"PEFT `lora_` key-set mismatch ({len(got_canon)} vs expected {len(exp_canon)}): "
+                f"missing={miss_l}, unexpected={unexp_l}"
+            )
+    return {"n_head_tensors": loaded_h, "n_lora_tensors": len(live_lora_keys)}
+
+
+def compute_strict_reload_parity_metrics(
+    reloaded_logits: np.ndarray,
+    ref_logits: np.ndarray,
+    max_diff_tol: float = 1.0e-4,
+    min_cos_tol: float = 0.999,
+) -> Dict[str, Any]:
+    """`P0-R3`: Enforces `max_abs_diff < 1e-4` AND `min_row_cosine > 0.999` (NOT `8e-2` / `mean`)."""
+    A = np.asarray(reloaded_logits, dtype=np.float64)
+    B = np.asarray(ref_logits, dtype=np.float64)
+    if A.shape != B.shape or A.ndim != 2 or len(A) == 0:
+        raise ValueError(f"Invalid reload logit shapes: {A.shape} vs {B.shape}")
+    max_diff = float(np.max(np.abs(A - B)))
+    nrm_a = np.maximum(np.linalg.norm(A, axis=1), 1.0e-8)
+    nrm_b = np.maximum(np.linalg.norm(B, axis=1), 1.0e-8)
+    row_cos = np.sum(A * B, axis=1) / (nrm_a * nrm_b)
+    min_cos = float(np.min(row_cos))
+    mean_cos = float(np.mean(row_cos))
+    passed = bool(max_diff < float(max_diff_tol) and min_cos > float(min_cos_tol))
+    return {
+        "max_abs_diff": max_diff,
+        "min_row_cosine": min_cos,
+        "mean_row_cosine": mean_cos,
+        "passed": passed,
+    }
+
+
+# =============================================================================
+# 4. PyTorch `Reader A` / `Reader B` (Selective Forward Hooks, `output_hidden_states=False`!)
 # =============================================================================
 
 if HAS_TORCH:
@@ -977,7 +1439,7 @@ if HAS_TORCH:
 
 
 # =============================================================================
-# 4. Atomic Salami Engine + Durable Wall-Clock Checkpointing (`#404` Items 1-2)
+# 5. Atomic Salami Engine + 2-Gen Verified Wall-Clock Checkpointing (`P0-R1, R4, R5, R6`)
 # =============================================================================
 
 @dataclass
@@ -1008,6 +1470,13 @@ class AtomicTrainState:
     label_smoothing: float = 0.015
     ckpt_path: Optional[str] = None
     ckpt_minutes: float = 20.0
+    run_id: str = ""
+    pilot_rows: int = 0
+    dataset_fingerprint: str = ""
+    partition_fingerprint: str = ""
+    training_config_hash: str = ""
+    base_revision: str = "unknown"
+    tokenizer_revision: str = "unknown"
     start_slice_idx: int = 0
     start_batch_idx: int = 0
     steps_done: int = 0
@@ -1019,28 +1488,82 @@ class AtomicTrainState:
     oom_retries: int = 0
 
 
+def clear_train_state_optimizer_refs_(st: AtomicTrainState) -> None:
+    """`#424` Precision 1a / `P0-R4`: Drop live optimizer/scheduler/scaler refs on `AtomicTrainState`."""
+    st.opt = None
+    st.sched = None
+    st.scaler = None
+
+
+def clear_train_state_model_refs_(st: AtomicTrainState) -> None:
+    """`#424` Precision 1b / `P0-R4`: Drop live model/tokenizer refs on `AtomicTrainState`."""
+    st.model = None
+    st.tok = None
+
+
+def _verify_checkpoint_payload_integrity(ck: Any, st: AtomicTrainState) -> None:
+    if not isinstance(ck, dict) or "trainable_sd" not in ck or "next_slice_idx" not in ck or "next_batch_idx" not in ck:
+        raise RuntimeError("Corrupt or incomplete Stage-M checkpoint payload!")
+    if int(ck.get("pilot_rows", 0)) != int(st.pilot_rows):
+        raise RuntimeError(
+            f"Checkpoint `pilot_rows` mismatch: ckpt={ck.get('pilot_rows')} vs current={st.pilot_rows}"
+        )
+    for fk in ("run_id", "dataset_fingerprint", "partition_fingerprint", "training_config_hash"):
+        exp_v = str(getattr(st, fk, "") or "")
+        got_v = str(ck.get(fk, "") or "")
+        if exp_v and got_v and exp_v != got_v:
+            raise RuntimeError(f"Checkpoint `{fk}` mismatch: expected {exp_v!r}, got {got_v!r}")
+    if st.model is not None and hasattr(st.model, "named_parameters"):
+        exp_keys = {k for k, v in st.model.named_parameters() if getattr(v, "requires_grad", False)}
+        got_keys = set(ck["trainable_sd"].keys())
+        if got_keys != exp_keys:
+            raise RuntimeError(
+                f"Checkpoint trainable key-set mismatch: missing={sorted(exp_keys - got_keys)[:5]}, "
+                f"unexpected={sorted(got_keys - exp_keys)[:5]}"
+            )
+
+
 def save_atomic_checkpoint(st: AtomicTrainState, next_slice_idx: int, next_batch_idx: int) -> None:
+    """
+    `P0-R6`: Writes full state to a temp file, verifies readback integrity before rotation,
+    rotates existing primary checkpoint to `.prev` (retaining **2 verified checkpoint generations**),
+    and atomically promotes `tmp -> st.ckpt_path`.
+    """
     if not st.ckpt_path or not hasattr(st.torch_mod, "save"):
         return
     os.makedirs(os.path.dirname(os.path.abspath(st.ckpt_path)), exist_ok=True)
     tmp_p = f"{st.ckpt_path}.tmp.{os.getpid()}"
+    prev_p = f"{st.ckpt_path}.prev"
     tm = st.torch_mod
-    trainable_sd = {k: v.detach().cpu() for k, v in st.model.named_parameters() if v.requires_grad}
+    trainable_sd = {
+        k: (v.detach().cpu().clone() if hasattr(v.detach().cpu(), "clone") else v.detach().cpu())
+        for k, v in st.model.named_parameters()
+        if getattr(v, "requires_grad", False)
+    }
     payload = {
-        "format_version": 2,
+        "format_version": 3,
+        "manifest_revision": 2,
+        "run_id": str(st.run_id),
+        "pilot_rows": int(st.pilot_rows),
+        "dataset_fingerprint": str(st.dataset_fingerprint),
+        "partition_fingerprint": str(st.partition_fingerprint),
+        "training_config_hash": str(st.training_config_hash),
+        "base_revision": str(st.base_revision),
+        "tokenizer_revision": str(st.tokenizer_revision),
         "next_slice_idx": int(next_slice_idx),
         "next_batch_idx": int(next_batch_idx),
         "trainable_sd": trainable_sd,
         "optimizer": st.opt.state_dict() if hasattr(st.opt, "state_dict") else None,
         "scheduler": st.sched.state_dict() if hasattr(st.sched, "state_dict") else None,
         "scaler": st.scaler.state_dict() if hasattr(st.scaler, "state_dict") else None,
-        "numpy_rng": st.rng.bit_generator.state,
+        "numpy_rng": pickle.loads(pickle.dumps(st.rng.bit_generator.state)),
+        "python_rng": random.getstate(),
         "torch_rng": tm.get_rng_state() if hasattr(tm, "get_rng_state") else None,
         "cuda_rng": tm.cuda.get_rng_state_all() if (st.use_cuda and hasattr(tm.cuda, "get_rng_state_all")) else None,
-        "visited_mask": st.visited_mask,
-        "row_margins": st.row_margins,
-        "row_rivals": st.row_rivals,
-        "C_live": st.C_live,
+        "visited_mask": st.visited_mask.copy(),
+        "row_margins": st.row_margins.copy(),
+        "row_rivals": st.row_rivals.copy(),
+        "C_live": st.C_live.copy(),
         "cur_micro_bs": int(st.cur_micro_bs),
         "steps_done": int(st.steps_done),
         "rows_attempted": int(st.rows_attempted),
@@ -1051,17 +1574,57 @@ def save_atomic_checkpoint(st: AtomicTrainState, next_slice_idx: int, next_batch
         "oom_retries": int(st.oom_retries),
     }
     tm.save(payload, tmp_p)
+    if os.path.exists(tmp_p):
+        with open(tmp_p, "rb+") as f_sync:
+            f_sync.flush()
+            os.fsync(f_sync.fileno())
+    if hasattr(tm, "load"):
+        ck_ver = tm.load(tmp_p, map_location="cpu", weights_only=False)
+        if not isinstance(ck_ver, dict) or int(ck_ver.get("next_slice_idx", -1)) != int(next_slice_idx) or int(ck_ver.get("next_batch_idx", -1)) != int(next_batch_idx):
+            raise RuntimeError(f"Atomic checkpoint readback verification failed on {tmp_p}!")
+    if os.path.exists(st.ckpt_path):
+        os.replace(st.ckpt_path, prev_p)
     os.replace(tmp_p, st.ckpt_path)
 
 
 def load_atomic_checkpoint(st: AtomicTrainState) -> bool:
-    if not st.ckpt_path or not os.path.exists(st.ckpt_path) or not hasattr(st.torch_mod, "load"):
+    """
+    Loads the newest verified checkpoint generation (`st.ckpt_path`, falling back to
+    `st.ckpt_path + ".prev"` ONLY on file corruption/truncation; metadata/fingerprint
+    mismatches ALWAYS fail closed with `RuntimeError`).
+    """
+    if not st.ckpt_path or not hasattr(st.torch_mod, "load"):
         return False
+    prev_p = f"{st.ckpt_path}.prev"
+    candidates = [p for p in (st.ckpt_path, prev_p) if os.path.exists(p)]
+    if not candidates:
+        return False
+
     tm = st.torch_mod
-    ck = tm.load(st.ckpt_path, map_location="cpu", weights_only=False)
+    ck = None
+    last_corrupt_err: Optional[Exception] = None
+    for idx_c, cand_p in enumerate(candidates):
+        try:
+            loaded = tm.load(cand_p, map_location="cpu", weights_only=False)
+            if not isinstance(loaded, dict) or "trainable_sd" not in loaded or "visited_mask" not in loaded:
+                raise EOFError(f"Incomplete checkpoint dictionary in {cand_p}")
+        except (EOFError, pickle.UnpicklingError, OSError, RuntimeError, ValueError) as exc:
+            last_corrupt_err = exc
+            if idx_c + 1 < len(candidates):
+                print(f"[Stage M Warning] Primary checkpoint `{cand_p}` unreadable ({type(exc).__name__}); falling back to `{candidates[idx_c+1]}`.", flush=True)
+                continue
+            raise RuntimeError(f"All checkpoint generations unreadable ({candidates}): {exc}") from exc
+        _verify_checkpoint_payload_integrity(loaded, st)
+        ck = loaded
+        break
+
+    if ck is None:
+        raise RuntimeError(f"Failed to load atomic checkpoint: {last_corrupt_err}")
+
     for nm_p, prm in st.model.named_parameters():
         if nm_p in ck["trainable_sd"]:
-            prm.data.copy_(ck["trainable_sd"][nm_p].to(prm.device))
+            src_v = ck["trainable_sd"][nm_p]
+            prm.data.copy_(src_v.to(prm.device) if hasattr(src_v, "to") else src_v)
     if ck.get("optimizer") is not None and hasattr(st.opt, "load_state_dict"):
         st.opt.load_state_dict(ck["optimizer"])
     if ck.get("scheduler") is not None and hasattr(st.sched, "load_state_dict"):
@@ -1070,6 +1633,8 @@ def load_atomic_checkpoint(st: AtomicTrainState) -> bool:
         st.scaler.load_state_dict(ck["scaler"])
     if ck.get("numpy_rng") is not None:
         st.rng.bit_generator.state = ck["numpy_rng"]
+    if ck.get("python_rng") is not None:
+        random.setstate(ck["python_rng"])
     if ck.get("torch_rng") is not None and hasattr(tm, "set_rng_state"):
         tm.set_rng_state(ck["torch_rng"])
     if st.use_cuda and ck.get("cuda_rng") is not None and hasattr(tm.cuda, "set_rng_state_all"):
@@ -1091,11 +1656,25 @@ def load_atomic_checkpoint(st: AtomicTrainState) -> bool:
     return True
 
 
+def _is_grad_norm_finite(grad_norm: Any, tm: Any) -> bool:
+    if grad_norm is None:
+        return True
+    if isinstance(grad_norm, (float, int, np.floating, np.integer)):
+        return bool(math.isfinite(float(grad_norm)))
+    if hasattr(tm, "isfinite"):
+        res = tm.isfinite(grad_norm)
+        return bool(res.item()) if hasattr(res, "item") else bool(res)
+    if hasattr(grad_norm, "item"):
+        return bool(math.isfinite(float(grad_norm.item())))
+    return True
+
+
 def execute_atomic_salami_stage(
     st: AtomicTrainState,
     stage_label: str,
     salami_slices: Sequence[Sequence[np.ndarray]],
     max_batch_retries: int = 8,
+    max_steps_this_call: int = 0,
 ) -> Dict[str, Any]:
     tm = st.torch_mod
     oom_cls = getattr(getattr(tm, "cuda", None), "OutOfMemoryError", RuntimeError)
@@ -1105,6 +1684,7 @@ def execute_atomic_salami_stage(
     last_ckpt_t = t0
     init_committed = int(st.rows_committed)
     init_tokens = int(st.non_pad_tokens)
+    init_steps = int(st.steps_done)
     correct_seen = 0
     total_seen = 0
 
@@ -1113,6 +1693,7 @@ def execute_atomic_salami_stage(
             continue
         st.model.train()
         slice_loss_sum = 0.0
+        slice_batches_committed = 0
         for b_idx, r_ids in enumerate(slice_batches):
             if s_idx == int(st.start_slice_idx) and b_idx < int(st.start_batch_idx):
                 continue
@@ -1125,8 +1706,11 @@ def execute_atomic_salami_stage(
                 tx_c, _ = maybe_byte_preserving_crop_70_10_10_10(train_texts[int(r_i)], st.rng)
                 b_texts.append(tx_c if tx_c.strip() else ".")
 
-            enc = st.tok(b_texts, truncation=True, max_length=st.max_train_len, padding=False)
-            seq_list = enc["input_ids"]
+            enc = st.tok(b_texts, truncation=False, padding=False)
+            seq_list = [
+                sample_long_token_window_65_35(raw_s, st.max_train_len, st.rng)[0]
+                for raw_s in enc["input_ids"]
+            ]
             len_order = np.argsort([len(s) for s in seq_list], kind="mergesort")
             y_np = train_y[r_ids]
 
@@ -1189,7 +1773,18 @@ def execute_atomic_salami_stage(
 
                     prev_sc = float(st.scaler.get_scale()) if hasattr(st.scaler, "get_scale") else 1.0
                     st.scaler.unscale_(st.opt)
-                    tm.nn.utils.clip_grad_norm_(st.model.parameters(), 1.0)
+                    grad_norm = tm.nn.utils.clip_grad_norm_(st.model.parameters(), 1.0)
+                    # `P0-R5`: Verify grad_norm finiteness BEFORE stepping optimizer (critical for BF16)!
+                    if not _is_grad_norm_finite(grad_norm, tm):
+                        st.nan_skips += 1
+                        if hasattr(st.scaler, "is_enabled") and st.scaler.is_enabled():
+                            try:
+                                st.scaler.update(max(prev_sc * 0.5, 1.0))
+                            except TypeError:
+                                st.scaler.update()
+                        st.opt.zero_grad(set_to_none=True)
+                        continue
+
                     st.scaler.step(st.opt)
                     st.scaler.update()
                     new_sc = float(st.scaler.get_scale()) if hasattr(st.scaler, "get_scale") else prev_sc
@@ -1198,7 +1793,7 @@ def execute_atomic_salami_stage(
                         st.opt.zero_grad(set_to_none=True)
                         continue
 
-                    # Atomic commit ONLY after finite backward AND successful optimizer step!
+                    # Atomic commit ONLY after finite backward, finite grad_norm, AND successful optimizer step!
                     st.sched.step()
                     st.opt.zero_grad(set_to_none=True)
                     st.steps_done += 1
@@ -1220,6 +1815,7 @@ def execute_atomic_salami_stage(
                         pr_off[ar, yc_sub] = 0.0
                         np.add.at(st.C_live, yc_sub, pr_off)
                     slice_loss_sum += step_loss_val
+                    slice_batches_committed += 1
                     committed = True
                 except (oom_cls, RuntimeError) as exc:
                     if not isinstance(exc, oom_cls) and "out of memory" not in str(exc).lower():
@@ -1235,17 +1831,48 @@ def execute_atomic_salami_stage(
                     attempts = max(0, attempts - 1)
                     print(f"    [`{st.tag}` Auto-OOM] Halved micro_bs -> {st.cur_micro_bs}", flush=True)
 
-            if (time.time() - last_ckpt_t) >= float(st.ckpt_minutes) * 60.0:
+            # `P0-R1`: Hard fail on retry exhaustion — preserve uncommitted `(s_idx, b_idx)`!
+            if not committed:
+                save_atomic_checkpoint(st, s_idx, b_idx)
+                raise RuntimeError(
+                    f"[{st.tag}] Batch retry exhaustion ({attempts}/{max_batch_retries}) at "
+                    f"uncommitted cursor (slice={s_idx}, batch={b_idx}); "
+                    f"nan={st.nan_skips}, ovf={st.overflow_skips}, oom={st.oom_retries}."
+                )
+
+            if int(max_steps_this_call) > 0 and (int(st.steps_done) - init_steps) >= int(max_steps_this_call):
+                next_s, next_b = (s_idx, b_idx + 1) if (b_idx + 1) < len(slice_batches) else (s_idx + 1, 0)
+                save_atomic_checkpoint(st, next_s, next_b)
+                el_p = max(time.time() - t0, 1e-3)
+                sess_c = max(0, int(st.rows_committed) - init_committed)
+                sess_t = max(0, int(st.non_pad_tokens) - init_tokens)
+                return {
+                    "interrupted_after_steps": int(st.steps_done) - init_steps,
+                    "live_acc_pct": round(100.0 * correct_seen / float(max(total_seen, 1)), 2),
+                    "rows_attempted": int(st.rows_attempted),
+                    "rows_committed": int(st.rows_committed),
+                    "session_rows_committed": sess_c,
+                    "pass_per_sec": round(float(sess_c) / el_p, 3),
+                    "non_pad_tok_per_sec": round(float(sess_t) / el_p, 1),
+                    "nan_skips": int(st.nan_skips),
+                    "overflow_skips": int(st.overflow_skips),
+                    "oom_retries": int(st.oom_retries),
+                    "elapsed_sec": round(el_p, 2),
+                }
+
+            if (b_idx + 1) < len(slice_batches) and (time.time() - last_ckpt_t) >= float(st.ckpt_minutes) * 60.0:
                 save_atomic_checkpoint(st, s_idx, b_idx + 1)
                 last_ckpt_t = time.time()
 
         save_atomic_checkpoint(st, s_idx + 1, 0)
         last_ckpt_t = time.time()
         el = max(time.time() - t0, 1e-3)
+        sess_rows_now = max(0, int(st.rows_committed) - init_committed)
+        sess_toks_now = max(0, int(st.non_pad_tokens) - init_tokens)
         print(
             f"  [`{st.tag}` {stage_label} Slice {s_idx+1}/{len(salami_slices)}] "
-            f"loss={slice_loss_sum/max(len(slice_batches),1):.4f} acc={100.0*correct_seen/max(total_seen,1):.2f}% "
-            f"pass/s={st.rows_committed/el:.2f} tok/s={st.non_pad_tokens/el:.0f} "
+            f"loss={slice_loss_sum/max(slice_batches_committed,1):.4f} acc={100.0*correct_seen/max(total_seen,1):.2f}% "
+            f"pass/s={sess_rows_now/el:.2f} tok/s={sess_toks_now/el:.0f} "
             f"nan={st.nan_skips} ovf={st.overflow_skips} oom={st.oom_retries}",
             flush=True,
         )
@@ -1268,22 +1895,42 @@ def execute_atomic_salami_stage(
 
 
 # =============================================================================
-# 5. Open-Pool Loader, GPU Extraction, Manifest & Main
+# 6. Open-Pool Loader (`data_manifest.json` + `--offline-only`), GPU Extraction & Main
 # =============================================================================
 
-def load_or_bootstrap_open_pool_270k(comp_df: Any, cache_dir: str = "/content/vox_full_cache") -> Any:
+def load_or_bootstrap_open_pool_270k(
+    comp_df: Any,
+    cache_dir: str = "/content/vox_full_cache",
+    offline_only: bool = False,
+    data_manifest_path: Optional[str] = None,
+) -> Tuple[Any, str, Optional[str]]:
     import pandas as pd
 
     os.makedirs(cache_dir, exist_ok=True)
+    manifest_file = data_manifest_path or os.path.join(cache_dir, "data_manifest.json")
+    pinned_manifest: Optional[Dict[str, Any]] = None
+    if os.path.exists(manifest_file):
+        with open(manifest_file, "r", encoding="utf-8") as fm:
+            pinned_manifest = json.load(fm)
+
     pool_idx_path = os.path.join(cache_dir, "pool_stage_m_purified_270k.parquet")
     valid_models = set(comp_df["model"].astype(str).unique())
     forbidden = {"flag_near_train_prompt", "flag_train_prompt_regen"}
     for cand_pq in (pool_idx_path, os.path.join(cache_dir, "pool_stage_l_purified_270k.parquet")):
         if os.path.exists(cand_pq):
+            if pinned_manifest and pinned_manifest.get("purified_parquet_sha256"):
+                live_sha = compute_file_sha256(cand_pq)
+                if live_sha != pinned_manifest["purified_parquet_sha256"]:
+                    if cand_pq == pool_idx_path or not os.path.exists(pool_idx_path):
+                        raise RuntimeError(
+                            f"Warm purified parquet SHA-256 mismatch on {cand_pq}: "
+                            f"expected {pinned_manifest['purified_parquet_sha256']}, got {live_sha}"
+                        )
+                    continue
             df = pd.read_parquet(cand_pq)
             if {"text", "model", "prompt_canon"}.issubset(df.columns) and len(forbidden & set(df.columns)) == 0 and len(df) >= 200000:
                 print(f"[Stage M] Reused warm purified Open Pool parquet: {cand_pq} ({len(df):,} rows)", flush=True)
-                return df[df["model"].isin(valid_models)].reset_index(drop=True)
+                return df[df["model"].isin(valid_models)].reset_index(drop=True), cand_pq, None
 
     import subprocess
     import pyarrow.parquet as pq_mod
@@ -1291,8 +1938,14 @@ def load_or_bootstrap_open_pool_270k(comp_df: Any, cache_dir: str = "/content/vo
     hits = sorted(
         glob.glob("/root/.cache/kagglehub/**/ntl_open_pool.parquet", recursive=True)
         + glob.glob("/content/**/ntl_open_pool.parquet", recursive=True)
+        + glob.glob("/kaggle/input/**/ntl_open_pool.parquet", recursive=True)
     )
     if not hits:
+        if offline_only:
+            raise RuntimeError(
+                "--offline-only is set: network `kagglehub.dataset_download` and `pip install` are forbidden, "
+                "and no local Open Pool parquet was found!"
+            )
         try:
             import kagglehub  # type: ignore[import-not-found]
         except ImportError:
@@ -1303,6 +1956,13 @@ def load_or_bootstrap_open_pool_270k(comp_df: Any, cache_dir: str = "/content/vo
     if not hits:
         raise FileNotFoundError("ntl_open_pool.parquet not found!")
     raw_pq = hits[0]
+    if pinned_manifest and pinned_manifest.get("raw_parquet_sha256"):
+        live_raw_sha = compute_file_sha256(raw_pq)
+        if live_raw_sha != pinned_manifest["raw_parquet_sha256"]:
+            raise RuntimeError(
+                f"Raw Open Pool parquet SHA-256 mismatch on {raw_pq}: "
+                f"expected {pinned_manifest['raw_parquet_sha256']}, got {live_raw_sha}"
+            )
     avail = set(pq_mod.ParquetFile(raw_pq).schema.names)
     cols = [c for c in ("id", "text", "model", "prompt_canon", "match_weight", "gen_reasoning", "flag_near_train_prompt", "flag_train_prompt_regen") if c in avail]
     pdf = pd.read_parquet(raw_pq, columns=cols)
@@ -1314,13 +1974,13 @@ def load_or_bootstrap_open_pool_270k(comp_df: Any, cache_dir: str = "/content/vo
     if "gen_reasoning" in pdf.columns:
         pdf = pdf[(pdf["model"] != "kimi-k3") | (pdf["gen_reasoning"] == "high")]
     if "match_weight" in pdf.columns:
-        pdf = pdf.sort_values("match_weight", ascending=False)
+        pdf = pdf.sort_values("match_weight", ascending=False, kind="mergesort")
     pdf = pdf.drop_duplicates(["prompt_canon", "model"])
     comp_norms = {normalize_text(t) for t in comp_df["text"].astype(str).tolist()}
     pdf["_norm"] = [normalize_text(t) for t in pdf["text"].astype(str).tolist()]
     pdf = pdf[~pdf["_norm"].isin(comp_norms)].drop_duplicates("_norm").drop(columns=["_norm"])
     pdf[["text", "model", "prompt_canon"]].to_parquet(pool_idx_path, index=False)
-    return pdf.reset_index(drop=True)
+    return pdf.reset_index(drop=True), pool_idx_path, raw_pq
 
 
 def extract_causal_corpus_gpu(
@@ -1411,7 +2071,7 @@ def extract_causal_corpus_gpu(
     return S_out, P28_out, v_out, full_lens
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--backbone", default="qwen3_8b", choices=sorted(BACKBONE_CATALOG.keys()))
     ap.add_argument("--pool-mode", default="reader_b", choices=("reader_a", "reader_b"))
@@ -1423,22 +2083,46 @@ def main() -> None:
     ap.add_argument("--train-csv", default="/content/train.csv")
     ap.add_argument("--out-dir", default="/content/vox_full_results")
     ap.add_argument("--cache-dir", default="/content/vox_full_cache")
+    ap.add_argument("--data-manifest", default="", help="Optional explicit path to immutable data_manifest.json.")
     ap.add_argument("--salami-slice-rows", type=int, default=18000)
     ap.add_argument("--seed", type=int, default=202607)
-    args = ap.parse_args()
+    ap.add_argument("--max-tr-l", type=int, default=0, help="Override max training sequence length (e.g. 320); 0 = hardware tier default.")
+    ap.add_argument("--micro-bs", type=int, default=0, help="Override initial training micro-batch size; 0 = hardware tier default.")
+    ap.add_argument("--eval-bs", type=int, default=0, help="Override evaluation extraction batch size (e.g. 12); 0 = hardware tier default.")
+    ap.add_argument("--run-id", default="", help="Explicit run identifier pinned into checkpoints and reader_manifest.json.")
+    ap.add_argument("--require-drive", action="store_true", default=False, help="Fail closed unless Google Drive (/content/drive/MyDrive) is mounted.")
+    ap.add_argument("--offline-only", action="store_true", default=False, help="Forbid runtime pip installs and network dataset/model fetches.")
+    return ap
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     if not HAS_TORCH:
         raise RuntimeError("PyTorch + CUDA required for QLoRA GPU training.")
+
+    seed_everything_deterministic(args.seed, torch_mod=torch)
 
     import subprocess
     for pkg in ("bitsandbytes", "peft", "accelerate"):
         try:
             __import__(pkg)
-        except ImportError:
+        except ImportError as exc_pkg:
+            if args.offline_only:
+                raise RuntimeError(f"--offline-only forbids runtime pip install for missing package `{pkg}`!") from exc_pkg
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
+    if args.require_drive:
+        drive_mounted = os.path.isdir("/content/drive/MyDrive")
+        ckpt_on_drive = os.path.abspath(args.ckpt_dir).startswith("/content/drive/") if args.ckpt_dir else drive_mounted
+        if not (drive_mounted and ckpt_on_drive):
+            raise RuntimeError(
+                f"--require-drive is set, but Google Drive (/content/drive/MyDrive) is not mounted "
+                f"(drive_mounted={drive_mounted}, ckpt_dir={args.ckpt_dir!r})!"
+            )
+
     import pandas as pd
-    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
     from sklearn.metrics import balanced_accuracy_score
     from transformers import AutoModel, AutoTokenizer, BitsAndBytesConfig
     from ntl_ext.config_data import make_split_55_25_20
@@ -1468,8 +2152,15 @@ def main() -> None:
     tr_idx, va_idx, _ = make_split_55_25_20(comp_df, seed=42)
     y_tr = np.array([c2i[str(m)] for m in comp_df["model"].iloc[tr_idx]], dtype=np.int64)
     y_va = np.array([c2i[str(m)] for m in comp_df["model"].iloc[va_idx]], dtype=np.int64)
+    tr_word_cuts = np.quantile([len(comp_texts_2699[int(i)].split()) for i in tr_idx], [0.25, 0.50, 0.75]).tolist()
 
-    pool_df = load_or_bootstrap_open_pool_270k(comp_df, cache_dir=args.cache_dir)
+    manifest_file = args.data_manifest or os.path.join(args.cache_dir, "data_manifest.json")
+    pool_df, purified_pq_path, raw_pq_path = load_or_bootstrap_open_pool_270k(
+        comp_df,
+        cache_dir=args.cache_dir,
+        offline_only=bool(args.offline_only),
+        data_manifest_path=manifest_file,
+    )
     pool_y = np.array([c2i[str(m)] for m in pool_df["model"].astype(str)], dtype=np.int64)
     pool_pack = partition_open_pool_3way(
         pool_df["text"].astype(str).tolist(), pool_y, pool_df["prompt_canon"].astype(str).tolist(),
@@ -1477,6 +2168,14 @@ def main() -> None:
     )
     del pool_df
     gc.collect()
+
+    data_manifest = build_or_verify_data_manifest(
+        manifest_path=manifest_file,
+        pool_pack=pool_pack,
+        purified_parquet_path=purified_pq_path,
+        raw_parquet_path=raw_pq_path,
+        partition_seed=int(args.seed),
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = device.type == "cuda"
@@ -1490,13 +2189,21 @@ def main() -> None:
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=amp_dtype,
     )
+    local_only = True if args.offline_only else False
     cands = (spec["pinned_repo"],) + (spec["fallback_repos"] if args.allow_fallback else ())
     tok, base_mod, used_repo = None, None, None
     for cand in cands:
         try:
-            print(f"[Stage M `{args.backbone}`] Loading 4-bit NF4 `{cand}` (trust_remote_code=False)...", flush=True)
-            tok = AutoTokenizer.from_pretrained(cand, trust_remote_code=False)
-            base_mod = AutoModel.from_pretrained(cand, quantization_config=bnb_cfg, device_map={"": 0}, trust_remote_code=False)
+            print(f"[Stage M `{args.backbone}`] Loading 4-bit NF4 `{cand}` (offline={local_only}, trust_remote_code=False)...", flush=True)
+            tok = AutoTokenizer.from_pretrained(cand, local_files_only=local_only, trust_remote_code=False)
+            base_mod = AutoModel.from_pretrained(
+                cand,
+                quantization_config=bnb_cfg,
+                torch_dtype=amp_dtype,
+                device_map={"": 0},
+                local_files_only=local_only,
+                trust_remote_code=False,
+            )
             used_repo = cand
             break
         except Exception as exc:
@@ -1507,6 +2214,10 @@ def main() -> None:
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
+    base_revision = str(getattr(getattr(base_mod, "config", None), "_commit_hash", None) or "unknown")
+    tokenizer_revision = str(getattr(tok, "init_kwargs", {}).get("_commit_hash", None) or base_revision)
+
+    seed_everything_deterministic(args.seed, torch_mod=torch)
     base_mod = prepare_model_for_kbit_training(base_mod, use_gradient_checkpointing=True)
     if hasattr(base_mod, "gradient_checkpointing_enable"):
         base_mod.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -1531,6 +2242,31 @@ def main() -> None:
         eff_bs, init_mbs, eval_bs, max_tr_l = 64, 4, 8, 384
     else:
         eff_bs, init_mbs, eval_bs, max_tr_l = 64, 2, 4, 320
+
+    if int(args.max_tr_l) > 0:
+        max_tr_l = int(args.max_tr_l)
+    if int(args.micro_bs) > 0:
+        init_mbs = int(args.micro_bs)
+    if int(args.eval_bs) > 0:
+        eval_bs = int(args.eval_bs)
+
+    run_stem = f"{spec['out_stem']}_pilot{args.pilot_rows}" if int(args.pilot_rows) > 0 else spec["out_stem"]
+    run_id = str(args.run_id).strip() or f"{run_stem}_{args.pool_mode}_s{args.seed}"
+    training_config_hash = compute_training_config_hash({
+        "backbone": args.backbone,
+        "repo": used_repo,
+        "pool_mode": args.pool_mode,
+        "loss_mode": args.loss_mode,
+        "lora_r": int(spec["lora_r"]),
+        "lora_alpha": int(spec["lora_alpha"]),
+        "lr_lora": float(spec["lr_lora"]),
+        "lr_head": float(spec["lr_head"]),
+        "eff_bs": int(eff_bs),
+        "max_tr_l": int(max_tr_l),
+        "salami_slice_rows": int(args.salami_slice_rows),
+        "pilot_rows": int(args.pilot_rows),
+        "seed": int(args.seed),
+    })
 
     lora_wd, lora_nd, head_wd, head_nd = [], [], [], []
     for nm, p in model.named_parameters():
@@ -1561,7 +2297,6 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=(use_cuda and amp_dtype == torch.float16), init_scale=4096.0)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else 0)
     n_tr = pool_pack["n_train_rows"]
-    run_stem = f"{spec['out_stem']}_pilot{args.pilot_rows}" if int(args.pilot_rows) > 0 else spec["out_stem"]
     ckpt_file = os.path.join(ckpt_dir, f"{run_stem}_{args.pool_mode}_atomic_ckpt.pt")
 
     st = AtomicTrainState(
@@ -1572,6 +2307,11 @@ def main() -> None:
         row_rivals=np.zeros(n_tr, dtype=np.int16), C_live=np.zeros((18, 18), dtype=np.float64),
         loss_fn=compute_stage_m_loss, torch_mod=torch, loss_mode=args.loss_mode, label_smoothing=0.015,
         ckpt_path=ckpt_file, ckpt_minutes=float(args.ckpt_minutes),
+        run_id=run_id, pilot_rows=int(args.pilot_rows),
+        dataset_fingerprint=data_manifest["dataset_fingerprint"],
+        partition_fingerprint=data_manifest["partition_fingerprint"],
+        training_config_hash=training_config_hash,
+        base_revision=base_revision, tokenizer_revision=tokenizer_revision,
     )
     if load_atomic_checkpoint(st):
         print(f"[Stage M] Resumed atomically from {ckpt_file} (slice={st.start_slice_idx}, batch={st.start_batch_idx}, committed={st.rows_committed:,})", flush=True)
@@ -1579,38 +2319,33 @@ def main() -> None:
     if use_cuda:
         torch.cuda.reset_peak_memory_stats(device)
     train_stats = execute_atomic_salami_stage(st, "Train-Disjoint90", slices)
+    n_open_pool_visited_pass1 = int(np.sum(st.visited_mask))
     peak_alloc_gb = round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 2) if use_cuda else 0.0
     peak_res_gb = round(torch.cuda.max_memory_reserved(device) / (1024 ** 3), 2) if use_cuda else 0.0
 
-    # Save deployable adapter + head + versioned manifest (`#404` Item 3)
+    # Save deployable adapter + tokenizer + head (`#404` Item 3 & `P0-R6` `manifest_revision: 2`)
     adapter_dir = os.path.join(args.out_dir, f"{run_stem}_adapter")
     os.makedirs(adapter_dir, exist_ok=True)
     model.base.save_pretrained(adapter_dir)
-    head_sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if not k.startswith("base.")}
+    tok.save_pretrained(adapter_dir)
+    saved_lora_keys = extract_peft_lora_key_list(model)
+    head_sd = extract_non_base_head_state_dict(model)
     head_pt_path = os.path.join(adapter_dir, "role_head.pt")
     torch.save(head_sd, head_pt_path)
-    ckpt_hash = hashlib.sha256(open(head_pt_path, "rb").read()).hexdigest()[:16]
-    manifest = {
-        "schema_version": "stage_m_v1",
-        "backbone": args.backbone,
-        "repo": used_repo,
-        "pool_mode": args.pool_mode,
-        "loss_mode": args.loss_mode,
-        "layers": [model.l1_idx, model.l2_idx, model.l3_idx],
-        "max_train_len": max_tr_l,
-        "max_eval_len": 384,
-        "lora_r": int(spec["lora_r"]),
-        "lora_alpha": int(spec["lora_alpha"]),
-        "ckpt_hash": ckpt_hash,
-    }
-    with open(os.path.join(adapter_dir, "reader_manifest.json"), "w", encoding="utf-8") as fm:
-        json.dump(manifest, fm, indent=2)
+    with open(head_pt_path, "rb") as fh_hash:
+        ckpt_hash = hashlib.sha256(fh_hash.read()).hexdigest()[:16]
 
-    # Free optimizer before extraction
+    # `P0-R4` (`#424` Precision 1a): Clear optimizer/scheduler/scaler refs on BOTH `st` and local scope!
+    clear_train_state_optimizer_refs_(st)
     del opt, sched, scaler
     gc.collect()
     if use_cuda:
         torch.cuda.empty_cache()
+
+    # `#424` Precision 2 (`P0-R3 / P0-R7`): Align `prepare_model_for_kbit_training`-upcast non-4bit `fp32`
+    # base buffers/weights back to `amp_dtype` BEFORE extracting `head_fit`, `val`, `comp_2699`, and `ref16_logits`!
+    n_aligned_live = align_causal_reader_inference_dtypes_(model, amp_dtype, float32_dtype=torch.float32)
+    print(f"[Stage M] Freed optimizer & aligned {n_aligned_live} non-4bit base tensors to {amp_dtype} for inference parity.", flush=True)
 
     S_hf, P28_hf, views_hf, lens_hf = extract_causal_corpus_gpu(model, tok, pool_pack["head_fit_texts"], device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
     S_val, P28_val, views_val, lens_val = extract_causal_corpus_gpu(model, tok, pool_pack["val_texts"], device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
@@ -1623,20 +2358,48 @@ def main() -> None:
         [v.astype(np.float32) for v in views_comp], S_comp, n_classes=18,
     )
     rms_p28_neu = max(float(np.sqrt(np.mean(P28_hf.astype(np.float64) ** 2))), 1e-4)
-    P28_ens = 0.55 * (P28_comp.astype(np.float64) / rms_p28_neu) + 0.45 * fit_res["P_comp_28"].astype(np.float64)
+    # `P0-R2`: Zero neural `P28` weight when `loss_mode == "ce"`!
+    P28_ens, w_p28_neu = blend_stage_m_p28_predictions(fit_res["P_comp_28"], P28_comp, rms_p28_neu, args.loss_mode)
     head_pack = dict(fit_res["offline_head_pack"])
     head_pack["rms_p28_neu"] = np.array([rms_p28_neu], dtype=np.float64)
+    head_pack["neural_p28_weight"] = np.array([w_p28_neu], dtype=np.float64)
     head_npz_path = os.path.join(adapter_dir, "openpool_multiview_head.npz")
     np.savez_compressed(head_npz_path, **head_pack)
 
-    # `#BHM-R2`: Disk-reload `< 1e-4` parity check on `openpool_multiview_head.npz`!
+    manifest = {
+        "schema_version": "stage_m_v1",
+        "manifest_revision": 2,
+        "run_id": run_id,
+        "backbone": args.backbone,
+        "repo": used_repo,
+        "base_revision": base_revision,
+        "tokenizer_revision": tokenizer_revision,
+        "pool_mode": args.pool_mode,
+        "loss_mode": args.loss_mode,
+        "neural_p28_weight": float(w_p28_neu),
+        "layers": [model.l1_idx, model.l2_idx, model.l3_idx],
+        "max_train_len": int(max_tr_l),
+        "max_eval_len": 384,
+        "lora_r": int(spec["lora_r"]),
+        "lora_alpha": int(spec["lora_alpha"]),
+        "n_lora_tensors": len(saved_lora_keys),
+        "n_head_tensors": len(head_sd),
+        "ckpt_hash": ckpt_hash,
+        "dataset_fingerprint": data_manifest["dataset_fingerprint"],
+        "partition_fingerprint": data_manifest["partition_fingerprint"],
+        "training_config_hash": training_config_hash,
+    }
+    with open(os.path.join(adapter_dir, "reader_manifest.json"), "w", encoding="utf-8") as fm:
+        json.dump(manifest, fm, indent=2)
+
+    # Disk-reload `< 1e-4` parity check on `openpool_multiview_head.npz`!
     with np.load(head_npz_path, allow_pickle=False) as dz:
         disk_pack = {k: np.asarray(dz[k]) for k in dz.files}
     rep_comp = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in views_comp], S_comp, P28_comp)
     assert float(np.max(np.abs(rep_comp["logits_ens"] - fit_res["comp_logits_fused"]))) < 1e-4
     assert float(np.max(np.abs(rep_comp["P_pairs28_ens"] - P28_ens.astype(np.float32)))) < 1e-4
 
-    # Score untouched `val` through disk-reloaded multiview pack + compute quartile BA & top-10 confusions
+    # Score untouched `val` through disk-reloaded multiview pack
     val_rep = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in views_val], S_val, P28_val)
     S_val_ens = val_rep["logits_ens"]
 
@@ -1657,7 +2420,7 @@ def main() -> None:
         tok_len_2699=tok_len_comp.astype(np.int32),
     )
 
-    # `#BHM-R2`, `#BHM-R4`: Exact-batching reference extraction before freeing live model, then fresh-model reload parity!
+    # Exact-batching reference extraction before freeing live model, then strict fresh-model reload parity (`P0-R3/R4/R7`)!
     long_rows = np.where(tok_len_comp > 408)[0][:6].tolist()
     short_rows = np.where(tok_len_comp <= 408)[0][:10].tolist()
     probe_idx = (long_rows + short_rows)[:16]
@@ -1665,45 +2428,80 @@ def main() -> None:
     S_ref16, P28_ref16, v_ref16, _ = extract_causal_corpus_gpu(
         model, tok, probe_texts, device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384
     )
-    ref16_logits = predict_openpool_multiview_from_pack(
+    rep_ref16 = predict_openpool_multiview_from_pack(
         disk_pack, [v.astype(np.float32) for v in v_ref16], S_ref16, P28_ref16
-    )["logits_ens"]
+    )
+    ref16_logits = rep_ref16["logits_ens"]
+    ref16_p28 = rep_ref16["P_pairs28_ens"]
 
-    del model, base_mod
+    # `P0-R4` (`#424` Precision 1b): Clear `st.model` & `del st` BEFORE freeing `model, base_mod`!
+    clear_train_state_model_refs_(st)
+    del st, model, base_mod
     gc.collect()
     if use_cuda:
         torch.cuda.empty_cache()
-    from peft import PeftModel
 
-    rel_base = AutoModel.from_pretrained(used_repo, quantization_config=bnb_cfg, device_map={"": 0}, trust_remote_code=False)
-    rel_peft = PeftModel.from_pretrained(rel_base, adapter_dir)
+    rel_tok = AutoTokenizer.from_pretrained(adapter_dir, local_files_only=True, trust_remote_code=False)
+    if rel_tok.pad_token is None:
+        rel_tok.pad_token = rel_tok.eos_token
+    rel_base = AutoModel.from_pretrained(
+        used_repo,
+        quantization_config=bnb_cfg,
+        torch_dtype=amp_dtype,
+        device_map={"": 0},
+        local_files_only=local_only,
+        trust_remote_code=False,
+    )
+    rel_peft = PeftModel.from_pretrained(rel_base, adapter_dir, is_trainable=False)
     rel_mod = CausalSelectiveHookReader(rel_peft, d_hidden=d_hid, pool_mode=args.pool_mode, n_classes=18)
-    rel_mod.load_state_dict(torch.load(head_pt_path, map_location="cpu", weights_only=True), strict=False)
+    loaded_head_sd = torch.load(head_pt_path, map_location="cpu", weights_only=True)
+    key_ver_stats = verify_and_load_head_and_adapter_keys(rel_mod, loaded_head_sd, expected_lora_keys=saved_lora_keys)
     rel_mod.move_head_to(device)
-    S_pr, P28_pr, v_pr, _ = extract_causal_corpus_gpu(rel_mod, tok, probe_texts, device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
+    align_causal_reader_inference_dtypes_(rel_mod, amp_dtype, float32_dtype=torch.float32)
+
+    S_pr, P28_pr, v_pr, _ = extract_causal_corpus_gpu(rel_mod, rel_tok, probe_texts, device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
     rep_pr = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in v_pr], S_pr, P28_pr)
-    reload_max_diff = float(np.max(np.abs(rep_pr["logits_ens"] - ref16_logits)))
-    nrm_a = np.maximum(np.linalg.norm(rep_pr["logits_ens"], axis=1), 1e-8)
-    nrm_b = np.maximum(np.linalg.norm(ref16_logits, axis=1), 1e-8)
-    reload_cos_sim = float(np.mean(np.sum(rep_pr["logits_ens"] * ref16_logits, axis=1) / (nrm_a * nrm_b)))
-    del rel_mod, rel_peft, rel_base
+    raw_parity = compute_strict_reload_parity_metrics(S_pr, S_ref16, max_diff_tol=1.0e-4, min_cos_tol=0.999)
+    parity = compute_strict_reload_parity_metrics(rep_pr["logits_ens"], ref16_logits, max_diff_tol=1.0e-4, min_cos_tol=0.999)
+    p28_reload_max_diff = float(np.max(np.abs(rep_pr["P_pairs28_ens"] - ref16_p28)))
+    reload_max_diff = max(parity["max_abs_diff"], raw_parity["max_abs_diff"], p28_reload_max_diff)
+    reload_min_cos = min(parity["min_row_cosine"], raw_parity["min_row_cosine"])
+    reload_mean_cos = parity["mean_row_cosine"]
+
+    del rel_mod, rel_peft, rel_base, rel_tok
     gc.collect()
     if use_cuda:
         torch.cuda.empty_cache()
 
-    # Validation quartile BA + per-class recall + top-10 confusions (`#404` Item 5)
+    # Validation quartile BA (all 3 definitions per Section 3.4) + monitor/locked split + per-class recall + top-10 confusions
     val_y = pool_pack["val_y"]
+    val_p = pool_pack["val_p"]
+    val_texts = pool_pack["val_texts"]
+    val_wlens = np.array([len(t.split()) for t in val_texts], dtype=np.int32)
     val_pred = S_val_ens.argmax(axis=1)
-    q_edges = np.quantile(lens_val, [0.25, 0.50, 0.75])
-    q_bins = np.digitize(lens_val, q_edges)
-    val_q_ba = {
-        f"Q{qi+1}": round(float(balanced_accuracy_score(val_y[q_bins == qi], val_pred[q_bins == qi])) * 100.0, 2)
-        for qi in range(4) if np.any(q_bins == qi)
-    }
+
+    def _quartiles_from_bins(bins_arr: np.ndarray) -> Dict[str, float]:
+        return {
+            f"Q{qi+1}": round(float(balanced_accuracy_score(val_y[bins_arr == qi], val_pred[bins_arr == qi])) * 100.0, 2)
+            for qi in range(4) if np.any(bins_arr == qi)
+        }
+
+    val_q_ba_tok = _quartiles_from_bins(np.digitize(lens_val, np.quantile(lens_val, [0.25, 0.50, 0.75])))
+    val_q_ba_hist_word = _quartiles_from_bins(np.digitize(val_wlens, [64, 120, 190]))
+    val_q_ba_tr55_word = _quartiles_from_bins(np.digitize(val_wlens, tr_word_cuts))
+
+    uniq_vp = sorted(set(str(p) for p in val_p.tolist()))
+    mon_p_set = set(uniq_vp[::2])
+    mon_mask = np.array([str(p) in mon_p_set for p in val_p.tolist()], dtype=bool)
+    lck_mask = ~mon_mask
+
     val_cls_rec = {
         SORTED_18_MODELS[c]: round(float(np.mean(val_pred[val_y == c] == c)) * 100.0, 2)
         for c in range(18) if np.any(val_y == c)
     }
+    fgk_recs = [val_cls_rec[SORTED_18_MODELS[c]] for c in (0, 9, 10, 16) if SORTED_18_MODELS[c] in val_cls_rec]
+    gem_recs = [val_cls_rec[SORTED_18_MODELS[c]] for c in (7, 8) if SORTED_18_MODELS[c] in val_cls_rec]
+
     conf_mat = np.zeros((18, 18), dtype=np.int64)
     np.add.at(conf_mat, (val_y, val_pred), 1)
     np.fill_diagonal(conf_mat, 0)
@@ -1712,23 +2510,42 @@ def main() -> None:
 
     summary = {
         "schema_version": "stage_m_v1",
+        "manifest_revision": 2,
+        "run_id": run_id,
         "backbone": args.backbone,
         "repo": used_repo,
+        "base_revision": base_revision,
+        "tokenizer_revision": tokenizer_revision,
         "pool_mode": args.pool_mode,
         "loss_mode": args.loss_mode,
+        "neural_p28_weight": float(w_p28_neu),
         "pilot_rows": int(args.pilot_rows),
+        "offline_only": bool(args.offline_only),
         "gpu": torch.cuda.get_device_name(0) if use_cuda else "cpu",
         "peak_vram_allocated_gb": peak_alloc_gb,
         "peak_vram_reserved_gb": peak_res_gb,
-        "reload_raw_text_max_diff": round(reload_max_diff, 6),
-        "reload_raw_text_cos_sim": round(reload_cos_sim, 6),
+        "reload_key_verification": key_ver_stats,
+        "reload_raw_text_max_diff": round(reload_max_diff, 8),
+        "reload_raw_text_min_cos_sim": round(reload_min_cos, 8),
+        "reload_raw_text_cos_sim": round(reload_mean_cos, 8),
+        "dataset_fingerprint": data_manifest["dataset_fingerprint"],
+        "partition_fingerprint": data_manifest["partition_fingerprint"],
+        "training_config_hash": training_config_hash,
         "te20_labels_accessed": False,
         "zero_train_csv_in_gradient_descent": True,
         "partition_counts": {"train": pool_pack["n_train_rows"], "head_fit": pool_pack["n_head_fit_rows"], "val": pool_pack["n_val_rows"]},
+        "n_open_pool_visited_pass1": n_open_pool_visited_pass1,
+        "prompt_counts": data_manifest["prompt_counts"],
         "train_telemetry": train_stats,
         "val_raw_neural_ba_pct": round(float(balanced_accuracy_score(val_y, S_val.argmax(axis=1))) * 100.0, 2),
         "val_multiview_ens_ba_pct": round(float(balanced_accuracy_score(val_y, val_pred)) * 100.0, 2),
-        "val_quartile_ba_pct": val_q_ba,
+        "val_monitor_ba_pct": round(float(balanced_accuracy_score(val_y[mon_mask], val_pred[mon_mask])) * 100.0, 2) if np.any(mon_mask) else 0.0,
+        "val_locked_ba_pct": round(float(balanced_accuracy_score(val_y[lck_mask], val_pred[lck_mask])) * 100.0, 2) if np.any(lck_mask) else 0.0,
+        "val_fable_glm_kimi_macro_recall_pct": round(float(np.mean(fgk_recs)), 2) if fgk_recs else 0.0,
+        "val_gemini_37_38_macro_recall_pct": round(float(np.mean(gem_recs)), 2) if gem_recs else 0.0,
+        "val_quartile_ba_pct": val_q_ba_tok,
+        "val_historical_word_quartile_ba_pct": val_q_ba_hist_word,
+        "val_tr55_word_quartile_ba_pct": val_q_ba_tr55_word,
         "val_per_class_recall_pct": val_cls_rec,
         "val_top10_confusions": val_top10_conf,
         "head_fit_tok_len_percentiles": {f"p{p}": int(np.percentile(lens_hf, p)) for p in (25, 50, 75, 90, 95)},
@@ -1743,8 +2560,15 @@ def main() -> None:
     out_json = os.path.join(args.out_dir, f"{run_stem}_summary.json")
     with open(out_json, "w", encoding="utf-8") as fj:
         json.dump(summary, fj, indent=2)
-    print(f"[Stage M] Saved {out_npz} & {out_json} (reload_max_diff={reload_max_diff:.5f}, cos={reload_cos_sim:.6f})!", flush=True)
-    assert reload_max_diff < 8e-2 and reload_cos_sim > 0.999, f"Fresh-model reload parity failed: diff={reload_max_diff}, cos={reload_cos_sim}"
+    print(
+        f"[Stage M] Saved {out_npz} & {out_json} "
+        f"(reload_max_diff={reload_max_diff:.6f}, min_cos={reload_min_cos:.6f})!",
+        flush=True,
+    )
+    assert parity["passed"] and raw_parity["passed"] and p28_reload_max_diff < 1.0e-4, (
+        f"Strict fresh-model reload parity failed (`P0-R3`): "
+        f"max_abs_diff={reload_max_diff} (req < 1e-4), min_row_cosine={reload_min_cos} (req > 0.999)"
+    )
 
 
 if __name__ == "__main__":
