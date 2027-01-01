@@ -101,6 +101,7 @@ from ntl_ext.stage_m_set_transformer_and_domain_adapt import (
     fit_tr_oof_simplex_blender,
     reset_dp_telemetry,
     run_stage_m_self_tests,
+    select_fold_local_zwhite_rank_cap,
 )
 
 
@@ -905,7 +906,9 @@ def main() -> None:
         joint_lean_blocks.append(S_sl_h100_2699)
     for ep in extra_openpool_packs:
         joint_lean_blocks.append(ep["logits_ens"])
-        if ep["Z_white"] is not None:
+        # Guard `JointCrossModal_*` against `N_tr < D` FWL blowup when high-D (`> 256-D`, e.g. `1,536-D`) `Z_white` auto-plugs:
+        # high-D `Z_white` streams enter as dedicated fold-local SVD-rank-capped (`{96, 192, 384}`) EB modalities instead!
+        if ep["Z_white"] is not None and ep["Z_white"].shape[1] <= 256:
             joint_lean_blocks.append(ep["Z_white"])
     X_joint_lean_2699 = np.hstack(joint_lean_blocks).astype(np.float32)
     X_joint_full_2699 = np.hstack(
@@ -1479,6 +1482,7 @@ def main() -> None:
         "C4_StageM_Lean_Pointwise_Simplex_MAP": [],
         "C5_StageM_Full_Pointwise_Simplex_MAP": [],
         "C6_StageM_Full_Pointwise_BayesMacroCA": [],
+        "C7_StageM_Full_Pointwise_ValGated_Deployed": [],
     }
     live_dp_parity_checks: Dict[str, float] = {
         "rot0_changed_group_fast_vs_numpy_ref_max_err": 0.0,
@@ -1798,8 +1802,8 @@ def main() -> None:
 
         # ---------------------------------------------------------------------
         # Step B: Fit Active-Fold `tr_r` Multi-Modal `ExactTwoFactorLOOEMModel`
-        #         + Degree-Binned (`|G|=1`, `2..6`, `7..12`, `>=13`) Zero-Capable Stacker
-        #         + 2,699-Row Rotation Projection Cache (`Codex M3.3 & 6.3 Step E`)
+        #         + 5-Bin (`|G| in {1, 2..6, 7..12, 13..17, 18}`) LOO-EM & Independent Exact-B3 Stackers
+        #         + Fold-Local `tr_r`-Only `{96, 192, 384}` SVD Rank Cap on `Z_white` (`Codex Round-2 Rank #1`)
         # ---------------------------------------------------------------------
         eb_specs_common: List[Tuple[str, np.ndarray, float]] = [
             ("Z640", Z640_2699, 0.22),
@@ -1811,22 +1815,22 @@ def main() -> None:
             if ep["Z_white"] is not None:
                 eb_specs_common.append((f"Z_white_{ep['tag']}", ep["Z_white"], 0.26))
 
-        eb_arr_map: Dict[str, np.ndarray] = {t: arr for t, arr, _ in eb_specs_common}
-        eb_arr_map.update({
-            "P_highD_full": P_highD_full_2699,
-            "P_highD_lean": P_highD_lean_2699,
-            "Zxp196": Zxp_2699,
-            "Z_frontier144": Z_frontier144_2699,
-            "JointCrossModal_full": X_joint_full_2699,
-            "JointCrossModal_lean": X_joint_lean_2699,
-        })
+        zwhite_rank_caps_rot: Dict[str, Optional[int]] = {}
+        for tag_zw, arr_zw, _ in eb_specs_common:
+            if tag_zw.startswith("Z_white"):
+                zwhite_rank_caps_rot[tag_zw] = select_fold_local_zwhite_rank_cap(
+                    arr_zw[tr_r], y_tr, p_tr, n_classes=C, cand_dims=(96, 192, 384), hard_max_dim=384
+                )
 
         eb_models_common: Dict[str, ExactTwoFactorLOOEMModel] = {}
         eb_eval_caches: Dict[str, Dict[str, Any]] = {}
 
         def _fit_one_eb(spec_item: Tuple[str, np.ndarray, np.ndarray]) -> Tuple[str, ExactTwoFactorLOOEMModel, Dict[str, Any]]:
             tag_m, X_full_m, M_oof_m = spec_item
-            m_obj = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18)
+            pca_cap = zwhite_rank_caps_rot.get(tag_m)
+            if pca_cap is None and X_full_m.shape[1] > 640:
+                pca_cap = 384
+            m_obj = ExactTwoFactorLOOEMModel(n_classes=C, beta_attn=0.0, qda_weight=0.18, max_pca_dim=pca_cap)
             m_obj.fit_with_oof(X_full_m[tr_r], y_tr, p_tr, n_oof_splits=5, M_post_oof=M_oof_m)
             ev_c = m_obj.precompute_eval_cache(X_full_m)
             # Release dense `(D, D)` Cholesky factor now that all `2,699` rows are projected into `ev_c` (`-15 MB` RAM!)
@@ -1866,11 +1870,14 @@ def main() -> None:
             eb_priors_f.append(pr_w)
             eb_order_full.append(m_tag)
 
-        eb_stack_full = fit_degree_binned_eb_stacker(eb_models_full, eb_order_full, y_tr, prior_weights=eb_priors_f)
+        eb_stack_full = fit_degree_binned_eb_stacker(eb_models_full, eb_order_full, y_tr, prior_weights=eb_priors_f, oof_attr="oof_bins_")
+        eb_stack_b3_full = fit_degree_binned_eb_stacker(eb_models_full, eb_order_full, y_tr, prior_weights=eb_priors_f, oof_attr="oof_b3_bins_")
+        eb_stack_b3q_full = fit_degree_binned_eb_stacker(eb_models_full, eb_order_full, y_tr, prior_weights=eb_priors_f, oof_attr="oof_b3_pqda_bins_")
         w_eb_sing_f, _ = eb_stack_full["weights"]["m1"]
-        w_eb_grp_f, _ = eb_stack_full["weights"]["m13_18"]
+        w_eb_grp_f, _ = eb_stack_full["weights"]["m18"]
         L_eb_sing_tr_oof_f = eb_stack_full["oof_blended"]["m1"]
-        L_eb_grp_tr_oof_f = eb_stack_full["oof_blended"]["m13_18"]
+        L_eb_grp_tr_oof_f = eb_stack_full["oof_blended"]["m18"]
+        L_eb_grp_b3_tr_oof_f = eb_stack_b3_full["oof_blended"]["m18"]
 
         eb_models_lean: Dict[str, ExactTwoFactorLOOEMModel] = dict(eb_models_common)
         eb_priors_l = [pr for _, _, pr in eb_specs_common]
@@ -1881,16 +1888,27 @@ def main() -> None:
             eb_order_lean.append(m_tag)
         del eb_res_map
 
-        eb_stack_lean = fit_degree_binned_eb_stacker(eb_models_lean, eb_order_lean, y_tr, prior_weights=eb_priors_l)
+        eb_stack_lean = fit_degree_binned_eb_stacker(eb_models_lean, eb_order_lean, y_tr, prior_weights=eb_priors_l, oof_attr="oof_bins_")
+        eb_stack_b3_lean = fit_degree_binned_eb_stacker(eb_models_lean, eb_order_lean, y_tr, prior_weights=eb_priors_l, oof_attr="oof_b3_bins_")
+        eb_stack_b3q_lean = fit_degree_binned_eb_stacker(eb_models_lean, eb_order_lean, y_tr, prior_weights=eb_priors_l, oof_attr="oof_b3_pqda_bins_")
         w_eb_sing_l, _ = eb_stack_lean["weights"]["m1"]
-        w_eb_grp_l, _ = eb_stack_lean["weights"]["m13_18"]
+        w_eb_grp_l, _ = eb_stack_lean["weights"]["m18"]
         L_eb_sing_tr_oof_l = eb_stack_lean["oof_blended"]["m1"]
-        L_eb_grp_tr_oof_l = eb_stack_lean["oof_blended"]["m13_18"]
+        L_eb_grp_tr_oof_l = eb_stack_lean["oof_blended"]["m18"]
+        L_eb_grp_b3_tr_oof_l = eb_stack_b3_lean["oof_blended"]["m18"]
+
+        # Free per-modality OOF bin matrices now that blended stacker summaries are fitted (`-10 MB` RAM!)
+        for _m_clean in set(eb_models_full.values()) | set(eb_models_lean.values()):
+            _m_clean.oof_bins_.clear()
+            _m_clean.oof_b3_bins_.clear()
+            _m_clean.oof_b3_pqda_bins_.clear()
 
         g_sing_oof_f = _fit_1d_blend_gamma(L_op_sing_tr_f, L_eb_sing_tr_oof_f, y_tr, gamma_prior=0.35, lam_prior=0.01)
         g_grp_oof_f = _fit_1d_blend_gamma(S_tr_cln_f / 0.55, L_eb_grp_tr_oof_f, y_tr, gamma_prior=0.40, lam_prior=0.01)
+        g_grp_b3_oof_f = _fit_1d_blend_gamma(S_tr_cln_f / 0.55, L_eb_grp_b3_tr_oof_f, y_tr, gamma_prior=0.50, lam_prior=0.008, hi=1.0)
         g_sing_oof_l = _fit_1d_blend_gamma(L_op_sing_tr_l, L_eb_sing_tr_oof_l, y_tr, gamma_prior=0.35, lam_prior=0.01)
         g_grp_oof_l = _fit_1d_blend_gamma(S_tr_cln_l / 0.55, L_eb_grp_tr_oof_l, y_tr, gamma_prior=0.45, lam_prior=0.01)
+        g_grp_b3_oof_l = _fit_1d_blend_gamma(S_tr_cln_l / 0.55, L_eb_grp_b3_tr_oof_l, y_tr, gamma_prior=0.50, lam_prior=0.008, hi=1.0)
         stage_timings_tot["step_b_eb_fit_and_cache_sec"] += time.perf_counter() - t_mark
         t_mark = time.perf_counter()
 
@@ -2129,10 +2147,10 @@ def main() -> None:
             if not has_multi:
                 return L_s, (L_s.copy() if compute_sing else _predict_eb_sing_cached(g_idx, is_lean))
 
-            # Score each active modality once via `eval_cache`, then combine with exact degree-binned `(w_bin, beta_bin)`!
+            # Score each active modality once via `eval_cache`, then combine with exact 5-bin `(w_bin, beta_bin)`!
             active_k = [
                 k_i for k_i in range(len(order_l))
-                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_18"))
+                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_17", "m18"))
             ]
             mod_preds: Dict[int, np.ndarray] = {}
             for k_i in active_k:
@@ -2150,7 +2168,7 @@ def main() -> None:
                 if m == 1:
                     sing_loc.append(int(g[0]))
                 elif m >= 2:
-                    by_bin[degree_bin_key(m)].append(np.asarray(g, dtype=np.int64))
+                    by_bin[degree_bin_key(m, C)].append(np.asarray(g, dtype=np.int64))
             if sing_loc:
                 si = np.asarray(sing_loc, dtype=np.int64)
                 L_g[si] = L_s[si] if compute_sing else _predict_eb_sing_cached(g_idx[si], is_lean)
@@ -2170,26 +2188,31 @@ def main() -> None:
             g_idx: np.ndarray,
             grps: Sequence[Sequence[int]],
             is_lean: bool,
+            use_qda_partial: bool = False,
         ) -> Tuple[np.ndarray, Dict[int, np.ndarray]]:
             """
-            Computes exact degree-binned multi-modal `B3` folded unary `U_eb` AND unified `18x18` Gram dict `G_eb_by_m`
-            (`tau = 1.0` units), matching each cluster size `m` to its exact degree-bin weights `(w_bin(m), beta_bin(m))`!
+            Computes exact 5-bin independently-calibrated multi-modal `B3` folded unary `U_eb` AND unified `18x18`
+            Gram dict `G_eb_by_m` (`tau = 1.0` units), using native `B3` OOF simplex weights & temperatures!
             """
             models_d = eb_models_lean if is_lean else eb_models_full
             order_l = eb_order_lean if is_lean else eb_order_full
-            st_pack = eb_stack_lean if is_lean else eb_stack_full
+            if use_qda_partial:
+                st_pack = eb_stack_b3q_lean if is_lean else eb_stack_b3q_full
+            else:
+                st_pack = eb_stack_b3_lean if is_lean else eb_stack_b3_full
             w_bins = st_pack["weights"]
 
             active_k = [
                 k_i for k_i in range(len(order_l))
-                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_18"))
+                if any(float(w_bins[bk][0][k_i]) > 0.0 for bk in ("m2_6", "m7_12", "m13_17", "m18"))
             ]
             u_each: Dict[int, np.ndarray] = {}
             g_each_mod: Dict[int, Dict[int, np.ndarray]] = {}
             for k_i in active_k:
                 m_tag = order_l[k_i]
                 u_k, g_k = models_d[m_tag].compute_exact_b3_unary_and_gram(
-                    None, grps, use_temp=True, eval_cache=eb_eval_caches[m_tag], g_idx=g_idx
+                    None, grps, use_temp=True, use_qda_partial=use_qda_partial,
+                    eval_cache=eb_eval_caches[m_tag], g_idx=g_idx,
                 )
                 u_each[k_i] = u_k
                 g_each_mod[k_i] = g_k
@@ -2204,7 +2227,7 @@ def main() -> None:
                 if m == 1:
                     sing_loc.append(int(g[0]))
                 elif m >= 2:
-                    by_bin[degree_bin_key(m)].append(np.asarray(g, dtype=np.int64))
+                    by_bin[degree_bin_key(m, C)].append(np.asarray(g, dtype=np.int64))
                     if 2 <= m < C:
                         seen_m.add(m)
             if sing_loc:
@@ -2221,7 +2244,7 @@ def main() -> None:
                 acc_u -= np.mean(acc_u, axis=-1, keepdims=True)
                 U_eb[rows_b] = acc_u
             for m_sz in seen_m:
-                wb, bb = w_bins[degree_bin_key(m_sz)]
+                wb, bb = w_bins[degree_bin_key(m_sz, C)]
                 Gm_acc = np.zeros((C, C), dtype=np.float64)
                 for k_i in active_k:
                     w_eff = float(bb * wb[k_i])
@@ -2459,6 +2482,7 @@ def main() -> None:
             g_m18: float,
             g_part: float,
             is_lean: bool,
+            use_qda_partial: bool = False,
         ) -> Tuple[np.ndarray, Dict[int, np.ndarray], Dict[str, np.ndarray]]:
             """
             EXACT Multi-Modal Closed-Form `B3` Fusion (`0` EM iterations, `0` lock-in!):
@@ -2473,7 +2497,7 @@ def main() -> None:
                 return L_sing_f, {}, tpk["w_naive"]
 
             U_aff, G_aff_by_m, w_b3 = _compute_affine_exact_b3(tpk, is_lean=is_lean)
-            U_eb, G_eb_by_m = _predict_eb_exact_b3(tpk["g_idx"], grps_t, is_lean=is_lean)
+            U_eb, G_eb_by_m = _predict_eb_exact_b3(tpk["g_idx"], grps_t, is_lean=is_lean, use_qda_partial=use_qda_partial)
 
             Su_out = np.empty_like(U_aff)
             for g in grps_t:
@@ -2570,43 +2594,65 @@ def main() -> None:
         _, L_eb_g_va_unv_l = _predict_eb_looem(tpk_va_unv["g_idx"], tpk_va_unv["grps"], M0_va_unv_l, is_lean=True, beta_attn=0.0, compute_sing=False)
         gamma_part_l = _fit_1d_blend_gamma(Su_va_unv_aff_l / 0.55, L_eb_g_va_unv_l, y_va_unv, gamma_prior=g_grp_oof_l, lam_prior=0.025)
 
-        # Tune `gamma_m18_b3` & `gamma_part_b3` directly on `(U_aff / 0.55, U_eb)` + Shared-Forward `F` 4-point `psi_scale` sweep (`Codex 6.3 Step C`)!
+        # `Codex Round-2 Part 1.2`: Independent Exact-`B3` inner-`va_r` calibration (`hi=1.0` removing `0.85` ceiling,
+        # native `B3` OOF stacker, AND inner-`va_r` validation gate for partial-group canonical QDA + 4-point `psi_scale`)!
+        psi_cands = (0.0, 0.35, 0.65, 1.0)
         U_aff_m18_f, _, _ = _compute_affine_exact_b3(tpk_va_m18, is_lean=False)
-        U_eb_m18_f, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=False)
-        gamma_m18_b3_f = _fit_1d_blend_gamma(U_aff_m18_f / 0.55, U_eb_m18_f, y_va_m18, gamma_prior=g_grp_oof_f, lam_prior=0.025)
+        U_eb_m18_f, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=False, use_qda_partial=False)
+        gamma_m18_b3_f = _fit_1d_blend_gamma(U_aff_m18_f / 0.55, U_eb_m18_f, y_va_m18, gamma_prior=g_grp_b3_oof_f, lam_prior=0.020, hi=1.0)
 
         U_aff_vu_f, _, _ = _compute_affine_exact_b3(tpk_va_unv, is_lean=False)
-        U_eb_vu_f, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=False)
-        gamma_part_b3_f = _fit_1d_blend_gamma(U_aff_vu_f / 0.55, U_eb_vu_f, y_va_unv, gamma_prior=gamma_part_f, lam_prior=0.025)
+        best_b3_pqda_f = False
+        best_psi_f = 1.0
+        best_psi_nll = float("inf")
+        gamma_part_b3_f = gamma_m18_b3_f
+        Su_va_unv_b3 = np.zeros_like(U_aff_vu_f)
+        G_va_unv_b3: Dict[int, np.ndarray] = {}
+        for cand_pqda in (False, True):
+            U_eb_vu_c, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=False, use_qda_partial=cand_pqda)
+            gp_c = _fit_1d_blend_gamma(U_aff_vu_f / 0.55, U_eb_vu_c, y_va_unv, gamma_prior=g_grp_b3_oof_f, lam_prior=0.020, hi=1.0)
+            Su_b3_c, G_b3_c, _ = _fuse_clean_eb_exact_b3(
+                tpk_va_unv, gamma_sing_f, gamma_m18_b3_f, gp_c, is_lean=False, use_qda_partial=cand_pqda
+            )
+            M_psi_c = batched_exact_b3_forward_and_multi_psi_marginals(
+                Su_b3_c, tpk_va_unv["grps"], G_b3_c, psi_cands, tau=0.55, scale_singletons_by_tau=False
+            )
+            for cand_psi, M_psi in zip(psi_cands, M_psi_c):
+                nll_p = -float(np.mean(np.log(np.clip(M_psi[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
+                margin_req = 0.0 if not cand_pqda else 3e-4
+                if nll_p <= best_psi_nll - margin_req:
+                    best_psi_nll = nll_p
+                    best_psi_f = cand_psi
+                    best_b3_pqda_f = cand_pqda
+                    gamma_part_b3_f = gp_c
+                    Su_va_unv_b3, G_va_unv_b3 = Su_b3_c, G_b3_c
 
         U_aff_m18_l, _, _ = _compute_affine_exact_b3(tpk_va_m18, is_lean=True)
-        U_eb_m18_l, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=True)
-        gamma_m18_b3_l = _fit_1d_blend_gamma(U_aff_m18_l / 0.55, U_eb_m18_l, y_va_m18, gamma_prior=g_grp_oof_l, lam_prior=0.025)
+        U_eb_m18_l, _ = _predict_eb_exact_b3(tpk_va_m18["g_idx"], tpk_va_m18["grps"], is_lean=True, use_qda_partial=False)
+        gamma_m18_b3_l = _fit_1d_blend_gamma(U_aff_m18_l / 0.55, U_eb_m18_l, y_va_m18, gamma_prior=g_grp_b3_oof_l, lam_prior=0.020, hi=1.0)
 
         U_aff_vu_l, _, _ = _compute_affine_exact_b3(tpk_va_unv, is_lean=True)
-        U_eb_vu_l, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=True)
-        gamma_part_b3_l = _fit_1d_blend_gamma(U_aff_vu_l / 0.55, U_eb_vu_l, y_va_unv, gamma_prior=gamma_part_l, lam_prior=0.025)
-
-        psi_cands = (0.0, 0.35, 0.65, 1.0)
-        Su_va_unv_b3, G_va_unv_b3, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
-        M_psi_list_f = batched_exact_b3_forward_and_multi_psi_marginals(
-            Su_va_unv_b3, tpk_va_unv["grps"], G_va_unv_b3, psi_cands, tau=0.55, scale_singletons_by_tau=False
-        )
-        best_psi_f, best_psi_nll = 1.0, float("inf")
-        for cand_psi, M_psi in zip(psi_cands, M_psi_list_f):
-            nll_p = -float(np.mean(np.log(np.clip(M_psi[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
-            if nll_p < best_psi_nll:
-                best_psi_nll, best_psi_f = nll_p, cand_psi
-
-        Su_va_unv_b3_l, G_va_unv_b3_l, _ = _fuse_clean_eb_exact_b3(tpk_va_unv, gamma_sing_l, gamma_m18_b3_l, gamma_part_b3_l, is_lean=True)
-        M_psi_list_l = batched_exact_b3_forward_and_multi_psi_marginals(
-            Su_va_unv_b3_l, tpk_va_unv["grps"], G_va_unv_b3_l, psi_cands, tau=0.55, scale_singletons_by_tau=False
-        )
-        best_psi_l, best_psi_nll_l = 1.0, float("inf")
-        for cand_psi, M_psi_l in zip(psi_cands, M_psi_list_l):
-            nll_pl = -float(np.mean(np.log(np.clip(M_psi_l[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
-            if nll_pl < best_psi_nll_l:
-                best_psi_nll_l, best_psi_l = nll_pl, cand_psi
+        best_b3_pqda_l = False
+        best_psi_l = 1.0
+        best_psi_nll_l = float("inf")
+        gamma_part_b3_l = gamma_m18_b3_l
+        for cand_pqda_l in (False, True):
+            U_eb_vu_lc, _ = _predict_eb_exact_b3(tpk_va_unv["g_idx"], tpk_va_unv["grps"], is_lean=True, use_qda_partial=cand_pqda_l)
+            gp_lc = _fit_1d_blend_gamma(U_aff_vu_l / 0.55, U_eb_vu_lc, y_va_unv, gamma_prior=g_grp_b3_oof_l, lam_prior=0.020, hi=1.0)
+            Su_b3_lc, G_b3_lc, _ = _fuse_clean_eb_exact_b3(
+                tpk_va_unv, gamma_sing_l, gamma_m18_b3_l, gp_lc, is_lean=True, use_qda_partial=cand_pqda_l
+            )
+            M_psi_lc = batched_exact_b3_forward_and_multi_psi_marginals(
+                Su_b3_lc, tpk_va_unv["grps"], G_b3_lc, psi_cands, tau=0.55, scale_singletons_by_tau=False
+            )
+            for cand_psi, M_psi_l in zip(psi_cands, M_psi_lc):
+                nll_pl = -float(np.mean(np.log(np.clip(M_psi_l[idx_vu, y_va_unv], 1e-12, 1.0)))) + 0.004 * ((cand_psi - 1.0) ** 2)
+                margin_req_l = 0.0 if not cand_pqda_l else 3e-4
+                if nll_pl <= best_psi_nll_l - margin_req_l:
+                    best_psi_nll_l = nll_pl
+                    best_psi_l = cand_psi
+                    best_b3_pqda_l = cand_pqda_l
+                    gamma_part_b3_l = gp_lc
 
         # Live Rotation-0 Numerical Equivalence Assertion (`<= 1e-12` vs unoptimized Pure-NumPy Reference DP!)
         t_parity_pause = 0.0
@@ -2730,12 +2776,16 @@ def main() -> None:
         dec_cln_f = DegreeGatedUnifiedVOXV3Decoder(n_classes=C, setvoice_weight=0.0, enable_singleton_bayes_ca=True).fit_on_train_oof(M_tr_stagem_f, L_tr_sing_f, y_tr)
         dec_cln_l = DegreeGatedUnifiedVOXV3Decoder(n_classes=C, setvoice_weight=0.0, enable_singleton_bayes_ca=True).fit_on_train_oof(M_tr_stagem_l, L_tr_sing_l, y_tr)
 
-        # `Codex 2.2` Validation Gate for Singleton MAP vs `BayesMacroCA` on inner `va_r` (`L-Decode:1511-1525`)!
-        loc_va_s1 = sample_kaggle_layout_indices(p_all_2699[va_r], "singleton_m1", seed=rot_i * 19 + 4, y_int=y_all_2699[va_r], n_classes=C)
+        # `Codex 2.2 + Blind Spot B Fix`: Map unshuffled `va_r[loc_va_s1_unshuf]` strictly to shuffled `tpk_va_m18` positions!
+        loc_va_s1_unshuf = sample_kaggle_layout_indices(p_all_2699[va_r], "singleton_m1", seed=rot_i * 19 + 4, y_int=y_all_2699[va_r], n_classes=C)
+        gidx_to_shuf_va = {int(g_i): loc_i for loc_i, g_i in enumerate(tpk_va_m18["g_idx"].tolist())}
+        shuf_va_s1 = np.array([gidx_to_shuf_va[int(va_r[int(u_i)])] for u_i in loc_va_s1_unshuf], dtype=np.int64)
+        assert np.array_equal(tpk_va_m18["g_idx"][shuf_va_s1], va_r[loc_va_s1_unshuf])
+        assert len(set(p_all_2699[tpk_va_m18["g_idx"][shuf_va_s1]].tolist())) == len(shuf_va_s1)
         for dec_u, L_va_all in ((dec_cln_f, L_sing_va_m18_f), (dec_cln_l, L_sing_va_m18_l)):
-            if dec_u.bayes_ca_decoder_ is not None and len(loc_va_s1) >= C:
-                Ps_va_s = softmax(L_va_all[loc_va_s1], axis=1)
-                yv_s = y_va_m18[loc_va_s1]
+            if dec_u.bayes_ca_decoder_ is not None and len(shuf_va_s1) >= C:
+                Ps_va_s = softmax(L_va_all[shuf_va_s1], axis=1)
+                yv_s = y_va_m18[shuf_va_s1]
                 pr_map_s = np.argmax(Ps_va_s, axis=1).astype(np.int64)
                 pr_ca_s = dec_u.bayes_ca_decoder_.decode(Ps_va_s, _canonicalize_groups_for_ca(Ps_va_s, [[i] for i in range(len(yv_s))]))
                 dec_u.use_bayes_ca_on_singletons_ = bool(_safe_ba_pct(yv_s, pr_ca_s) >= _safe_ba_pct(yv_s, pr_map_s))
@@ -2747,6 +2797,9 @@ def main() -> None:
             "gamma_part_full": round(gamma_part_f, 4),
             "gamma_m18_b3_full": round(gamma_m18_b3_f, 4),
             "gamma_part_b3_full": round(gamma_part_b3_f, 4),
+            "b3_use_partial_qda_full": bool(best_b3_pqda_f),
+            "b3_use_partial_qda_lean": bool(best_b3_pqda_l),
+            "zwhite_rank_caps": zwhite_rank_caps_rot,
             "m3_beta_attn_full": round(best_m3_beta_attn_f, 3),
             "m3_n_em_iters_full": int(best_m3_em_iters_f),
             "use_bayes_ca_singletons_full": bool(dec_cln_f.use_bayes_ca_on_singletons_),
@@ -2761,7 +2814,9 @@ def main() -> None:
             "eb_weights_sing_full": {t: round(float(w_eb_sing_f[i]), 4) for i, t in enumerate(eb_order_full)},
             "eb_weights_m2_6_full": {t: round(float(eb_stack_full["weights"]["m2_6"][0][i]), 4) for i, t in enumerate(eb_order_full)},
             "eb_weights_m7_12_full": {t: round(float(eb_stack_full["weights"]["m7_12"][0][i]), 4) for i, t in enumerate(eb_order_full)},
+            "eb_weights_m13_17_full": {t: round(float(eb_stack_full["weights"]["m13_17"][0][i]), 4) for i, t in enumerate(eb_order_full)},
             "eb_weights_grp_full": {t: round(float(w_eb_grp_f[i]), 4) for i, t in enumerate(eb_order_full)},
+            "eb_b3_weights_m18_full": {t: round(float(eb_stack_b3_full["weights"]["m18"][0][i]), 4) for i, t in enumerate(eb_order_full)},
             "mean_affine_eta_b": round(float(np.mean([d.eta_b_ for d in aff_deb.values()])), 4),
         })
         stage_timings_tot["step_e_val_calibration_sec"] += max(time.perf_counter() - t_mark - t_parity_pause, 0.0)
@@ -2772,7 +2827,7 @@ def main() -> None:
             loc_d = sample_kaggle_layout_indices(p_all_2699[te_r], d_lay, seed=rot_i)
             df_d = build_shuffled_kaggle_test_df(te_r[loc_d], seed=rot_i + 500)
             tpk_d = _extract_test_pack(df_d)
-            Su_d, G_d, w_d = _fuse_clean_eb_exact_b3(tpk_d, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
+            Su_d, G_d, w_d = _fuse_clean_eb_exact_b3(tpk_d, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False, use_qda_partial=best_b3_pqda_f)
             Mh_d = _run_hodge(tpk_d, Su_d, w_d, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_d, psi_scale_b3=best_psi_f, use_absent_twins=True)
             pr_d = dec_cln_f.decode(Mh_d, Su_d, tpk_d["grps"], tpk_d["wl"], M_sv=None, cohesions=tpk_d["coh"])
             validate_kaggle_submission(df_d, pd.DataFrame({"id": df_d["id"].tolist(), "model": [cls_list[int(c)] for c in pr_d]}), cls_list)
@@ -2824,6 +2879,8 @@ def main() -> None:
             else np.argmax(P558_f, axis=1)
         )
         paired_m1_all558_controls["C6_StageM_Full_Pointwise_BayesMacroCA"].append(_safe_ba_pct(y_te_all558, pr558_ca))
+        pr558_gated = pr558_ca if bool(dec_cln_f.use_bayes_ca_on_singletons_) else np.argmax(L_sing558_f, axis=1)
+        paired_m1_all558_controls["C7_StageM_Full_Pointwise_ValGated_Deployed"].append(_safe_ba_pct(y_te_all558, pr558_gated))
 
         # ---------------------------------------------------------------------
         # Step F: Blind Shuffled Kaggle `test_df[['id', 'text']]` Evaluation on Outer `te_r`
@@ -2882,11 +2939,13 @@ def main() -> None:
                 if "M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB" in model_names:
                     score_and_log("M3_Clean_ActiveFoldEB_IterativeLOOEM_Attn_PB", lay, test_df, pr_m3, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
-            # --- M4_Clean: Active-Fold `tr_r` Degree-Binned EB + Exact Closed-Form `B3` Subset-Marginalized Permanent + Novel3_PB ---
+            # --- M4_Clean: Active-Fold `tr_r` 5-Bin Independently-Calibrated EB + Exact Closed-Form `B3` Subset-Marginalized Permanent + Novel3_PB ---
             if lay == "singleton_m1" and Su_m3 is not None and Mh_m3 is not None and pr_m3 is not None:
                 Su_m4, Mh_m4, pr_m4 = Su_m3, Mh_m3, pr_m3
             else:
-                Su_m4, G_m4, w_m4 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False)
+                Su_m4, G_m4, w_m4 = _fuse_clean_eb_exact_b3(
+                    tpk, gamma_sing_f, gamma_m18_b3_f, gamma_part_b3_f, is_lean=False, use_qda_partial=best_b3_pqda_f
+                )
                 Mh_m4 = _run_hodge(tpk, Su_m4, w_m4, pair_specs_cln_f, th_cln_f, False, False, True, G_by_m_b3=G_m4, psi_scale_b3=best_psi_f, use_absent_twins=True)
                 pr_m4 = dec_cln_f.decode(Mh_m4, Su_m4, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
             score_and_log("M4_Clean_ActiveFoldEB_ExactB3_Hero_PB", lay, test_df, pr_m4, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
@@ -2901,7 +2960,9 @@ def main() -> None:
                 score_and_log("M4b_Clean_Hybrid_ExactB3_Plus_LOOEM_PB", lay, test_df, pr_m4b, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
 
             # --- M5_Clean: Practical `< 12 GB` Single-T4 Deployable Lean Triad (100% Zero-Hidden-Peer + Exact B3 + EB!) ---
-            Su_m5, G_m5, w_m5 = _fuse_clean_eb_exact_b3(tpk, gamma_sing_l, gamma_m18_b3_l, gamma_part_b3_l, is_lean=True)
+            Su_m5, G_m5, w_m5 = _fuse_clean_eb_exact_b3(
+                tpk, gamma_sing_l, gamma_m18_b3_l, gamma_part_b3_l, is_lean=True, use_qda_partial=best_b3_pqda_l
+            )
             Mh_m5 = _run_hodge(tpk, Su_m5, w_m5, pair_specs_cln_l, th_cln_l, True, False, True, G_by_m_b3=G_m5, psi_scale_b3=best_psi_l, use_absent_twins=True)
             pr_m5 = dec_cln_l.decode(Mh_m5, Su_m5, tpk["grps"], tpk["wl"], M_sv=None, cohesions=tpk["coh"])
             score_and_log("M5_Clean_Practical_LeanTriad_Under12GB_ExactB3", lay, test_df, pr_m5, tpk["cid"], tpk["grps"], sp_seed, q_cuts_tr_r)
@@ -2938,11 +2999,18 @@ def main() -> None:
         if bert_dom_pack is not None:
             bert_dom_pack.clear()
         ep_dom_packs.clear()
+        eb_stack_full.clear()
+        eb_stack_b3_full.clear()
+        eb_stack_b3q_full.clear()
+        eb_stack_lean.clear()
+        eb_stack_b3_lean.clear()
+        eb_stack_b3q_lean.clear()
         del (
             _extract_test_pack, _predict_eb_sing_cached, _predict_eb_looem, _predict_eb_exact_b3,
             _compute_affine_exact_b3, _compute_affine_looem_clean, _build_absent_twin_list,
             _run_hodge, _fuse_clean_eb_looem, _fuse_clean_eb_exact_b3,
             eb_models_common, eb_models_full, eb_models_lean, eb_eval_caches, aff_deb,
+            eb_stack_full, eb_stack_b3_full, eb_stack_b3q_full, eb_stack_lean, eb_stack_b3_lean, eb_stack_b3q_lean,
             qwen4_dom_pack, bert_dom_pack, ep_dom_packs,
             opt_leg, opt_cln_f, opt_cln_l, dec_leg, dec_cln0, dec_cln_f, dec_cln_l,
             tpk_va_m18, tpk_va_unv,
@@ -2970,6 +3038,7 @@ def main() -> None:
         k_g: round(float(np.mean([r[k_g] for r in rot_telemetry])), 4)
         for k_g in (
             "gamma_sing_full", "gamma_m18_full", "gamma_part_full", "gamma_m18_b3_full", "gamma_part_b3_full",
+            "b3_use_partial_qda_full", "b3_use_partial_qda_lean",
             "m3_beta_attn_full", "m3_n_em_iters_full",
             "gamma_sing_lean", "gamma_m18_lean", "gamma_part_lean", "gamma_m18_b3_lean", "gamma_part_b3_lean",
             "b3_psi_scale_full", "b3_psi_scale_lean", "mean_affine_eta_b",
@@ -2991,9 +3060,17 @@ def main() -> None:
         t: round(float(np.mean([r["eb_weights_m7_12_full"][t] for r in rot_telemetry])), 4)
         for t in rot_telemetry[0]["eb_weights_m7_12_full"]
     }
+    mean_eb_w_m13_17 = {
+        t: round(float(np.mean([r["eb_weights_m13_17_full"][t] for r in rot_telemetry])), 4)
+        for t in rot_telemetry[0]["eb_weights_m13_17_full"]
+    }
     mean_eb_w_grp = {
         t: round(float(np.mean([r["eb_weights_grp_full"][t] for r in rot_telemetry])), 4)
         for t in rot_telemetry[0]["eb_weights_grp_full"]
+    }
+    mean_eb_b3_w_m18 = {
+        t: round(float(np.mean([r["eb_b3_weights_m18_full"][t] for r in rot_telemetry])), 4)
+        for t in rot_telemetry[0]["eb_b3_weights_m18_full"]
     }
 
     paired_m1_all558_summary = {
@@ -3065,7 +3142,10 @@ def main() -> None:
             "eb_modality_simplex_weights_singleton_m1": mean_eb_w_sing,
             "eb_modality_simplex_weights_m2_6": mean_eb_w_m2_6,
             "eb_modality_simplex_weights_m7_12": mean_eb_w_m7_12,
+            "eb_modality_simplex_weights_m13_17": mean_eb_w_m13_17,
+            "eb_modality_simplex_weights_m18": mean_eb_w_grp,
             "eb_modality_simplex_weights_m13_18": mean_eb_w_grp,
+            "eb_b3_modality_simplex_weights_m18": mean_eb_b3_w_m18,
         },
         "clade_and_twin_diagnostics_20rot": clade_and_twin_diagnostics,
         "per_rotation_telemetry": rot_telemetry,

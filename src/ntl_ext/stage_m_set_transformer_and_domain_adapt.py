@@ -250,17 +250,33 @@ class ExactTwoFactorLOOEMModel:
         sd_0 = np.maximum(np.std(Xf, axis=0, keepdims=True), 1e-5)
         X_std = np.clip((Xf - mu_0) / sd_0, -self.clip_z, self.clip_z)
 
+        _, p_inv, p_cnt = np.unique(np.asarray(pids, dtype=object), return_inverse=True, return_counts=True)
+
         P_pca: Optional[np.ndarray] = None
         if self.max_pca_dim is not None and int(self.max_pca_dim) < D_in:
-            k_p = min(int(self.max_pca_dim), D_in, max(N - 2, 1))
-            _, _, Vt_p = svd(X_std, full_matrices=False)
-            P_pca = Vt_p[:k_p].T.copy()
+            k_p = min(int(self.max_pca_dim), D_in, max(N - 2, C))
+            # `Codex Round-2 Rank #1`: Strict fold-local FWL-class-preserving + within-prompt residual SVD rank cap!
+            # Preserves 100% of the `<= 17-D` FWL class-centroid span `Q_cls` lossless and selects remaining
+            # `k_p - r_cls` axes from within-prompt noise + scaled prompt-topic residuals (`0` `va_r/te_r` touch!).
+            mu_raw0, E_raw0, U_raw0, _ = _solve_exact_fwl_centroids(X_std, ya, p_inv, p_cnt, C, reg=1e-2)
+            Q_cls0, _ = np.linalg.qr(mu_raw0.T, mode="reduced")
+            r_cls0 = min(C - 1, Q_cls0.shape[1], k_p)
+            Q_cls0 = Q_cls0[:, :r_cls0].copy()
+            k_rem = k_p - r_cls0
+            if k_rem > 0:
+                R_src = np.vstack([E_raw0, math.sqrt(0.35) * U_raw0]) if len(U_raw0) > 0 else E_raw0
+                R_orth = R_src - (R_src @ Q_cls0) @ Q_cls0.T
+                _, _, Vt_rem = svd(R_orth, full_matrices=False)
+                Q_rem = Vt_rem[: min(k_rem, Vt_rem.shape[0])].T.copy()
+                P_pca, _ = np.linalg.qr(np.hstack([Q_cls0, Q_rem]), mode="reduced")
+                P_pca = P_pca[:, :k_p].copy()
+            else:
+                P_pca = Q_cls0
             X_work = X_std @ P_pca
         else:
             X_work = X_std
         D = X_work.shape[1]
 
-        _, p_inv, p_cnt = np.unique(np.asarray(pids, dtype=object), return_inverse=True, return_counts=True)
         mu_cls, E_res, U_p, mean_inv_m = _solve_exact_fwl_centroids(X_work, ya, p_inv, p_cnt, C, reg=1e-2)
 
         n_multi_p = int(np.sum(p_cnt >= 2))
@@ -624,29 +640,88 @@ class ExactTwoFactorLOOEMModel:
             out_grps.extend(chunks)
         return out_grps
 
-    def degree_temperature(self, m_sz: int) -> float:
+    @staticmethod
+    def _build_incomplete_13_17_eval_slices(
+        pa_fold: Sequence[Any],
+        target_sz: int = 15,
+        min_sz: int = 13,
+        max_sz: int = 17,
+        salt: int = 0xC937,
+    ) -> Tuple[List[List[int]], List[Tuple[List[int], List[int]]]]:
         """
-        Smooth piecewise-linear degree-binned temperature schedule across:
-          `m = 1` (`temp_b0_`), `m = 4` (`2..6`, `temp_b1_`), `m = 9` (`7..12`, `temp_b2_`), `m >= 17.5` (`>=13`, `temp_b3_`).
-        Eliminates `Codex M3.3` early saturation of `t(m)` at `m = 6`!
+        Builds deterministic prompt-local `13 <= |G| <= 17` incomplete subgroups so every validation row
+        in an `L = 18` prompt is scored inside a genuine `m = 15` incomplete subset (never merged back to `18`!).
+        Returns `(primary_groups, tail_group_and_write_pairs)`.
         """
-        t0 = float(getattr(self, "temp_b0_", self.temp_sing_))
-        t1 = float(getattr(self, "temp_b1_", 0.5 * (self.temp_sing_ + self.temp_full_)))
-        t2 = float(getattr(self, "temp_b2_", self.temp_full_))
-        t3 = float(getattr(self, "temp_b3_", self.temp_full_))
-        mf = float(m_sz)
+        by_p: Dict[str, List[int]] = defaultdict(list)
+        for loc_i, pid in enumerate(pa_fold):
+            by_p[str(pid)].append(loc_i)
+        prim_grps: List[List[int]] = []
+        tail_jobs: List[Tuple[List[int], List[int]]] = []
+        for pid_s in sorted(by_p.keys()):
+            rows = by_p[pid_s]
+            L = len(rows)
+            if L <= max_sz:
+                prim_grps.append(rows)
+                continue
+            seed_u32 = (zlib.crc32(pid_s.encode("utf-8")) ^ int(salt)) & 0xFFFFFFFF
+            perm = np.random.default_rng(seed_u32).permutation(L)
+            p_rows = [rows[int(k)] for k in perm]
+            tsz = min(max(int(target_sz), int(min_sz)), int(max_sz), L - 1)
+            prim_grps.append(p_rows[:tsz])
+            # Cover remaining `p_rows[tsz:]` inside a second `m = tsz` incomplete slice of the SAME prompt
+            for s_off in range(tsz, L, tsz):
+                rem = p_rows[s_off : min(s_off + tsz, L)]
+                need_peers = tsz - len(rem)
+                grp_tail = p_rows[:need_peers] + rem
+                tail_jobs.append((grp_tail, rem))
+        return prim_grps, tail_jobs
+
+    @staticmethod
+    def _interp_5anchor_temp(mf: float, t0: float, t1: float, t2: float, t3: float, t4: float, c_full: float) -> float:
         if mf <= 1.0:
             return t0
         if mf <= 4.0:
             r = (mf - 1.0) / 3.0
             return (1.0 - r) * t0 + r * t1
-        if mf <= 9.0:
-            r = (mf - 4.0) / 5.0
+        if mf <= 9.5:
+            r = (mf - 4.0) / 5.5
             return (1.0 - r) * t1 + r * t2
-        if mf < 17.5:
-            r = (mf - 9.0) / 8.5
+        if mf <= 15.0:
+            r = (mf - 9.5) / 5.5
             return (1.0 - r) * t2 + r * t3
-        return t3
+        hi_m = max(c_full, 15.5)
+        if mf < hi_m:
+            r = (mf - 15.0) / (hi_m - 15.0)
+            return (1.0 - r) * t3 + r * t4
+        return t4
+
+    def degree_temperature(self, m_sz: int) -> float:
+        """
+        Smooth 5-anchor degree-binned LOO-EM temperature schedule across:
+          `m = 1` (`temp_b0_`), `2..6` (`m=4`, `temp_b1_`), `7..12` (`m=9.5`, `temp_b2_`),
+          `13..17` (`m=15`, `temp_b3_`), `m = 18` (`temp_b4_`).
+        """
+        t0 = float(getattr(self, "temp_b0_", self.temp_sing_))
+        t1 = float(getattr(self, "temp_b1_", 0.5 * (self.temp_sing_ + self.temp_full_)))
+        t2 = float(getattr(self, "temp_b2_", self.temp_full_))
+        t3 = float(getattr(self, "temp_b3_", self.temp_full_))
+        t4 = float(getattr(self, "temp_b4_", t3))
+        return self._interp_5anchor_temp(float(m_sz), t0, t1, t2, t3, t4, float(self.n_classes))
+
+    def b3_degree_temperature(self, m_sz: int, use_qda_partial: bool = False) -> float:
+        """
+        Independent 5-anchor Exact-`B3` temperature schedule (`Codex Round-2 Part 1.2`: eliminates `M4` inheriting `M3` temps!).
+        """
+        if not hasattr(self, "temp_b3_0_"):
+            return self.degree_temperature(m_sz)
+        t0 = float(self.temp_b3_0_)
+        if use_qda_partial and hasattr(self, "temp_b3q_1_"):
+            t1, t2, t3 = float(self.temp_b3q_1_), float(self.temp_b3q_2_), float(self.temp_b3q_3_)
+        else:
+            t1, t2, t3 = float(self.temp_b3_1_), float(self.temp_b3_2_), float(self.temp_b3_3_)
+        t4 = float(self.temp_b3_4_)
+        return self._interp_5anchor_temp(float(m_sz), t0, t1, t2, t3, t4, float(self.n_classes))
 
     def fit_with_oof(
         self,
@@ -658,11 +733,8 @@ class ExactTwoFactorLOOEMModel:
     ) -> Tuple["ExactTwoFactorLOOEMModel", np.ndarray, np.ndarray]:
         """
         Fits strictly on `tr_r` and computes exact prompt-disjoint `n_oof_splits`-fold OOF logits across
-        all 4 `Codex M3.3` degree bins (`0` extra Cholesky/SVD fits — reuses fold whitening once!):
-          - `m1` (`|G| == 1`): Mirror-PLDA (`W = 0`)
-          - `m2_6` (`2 <= |G| <= 6`): partial-group `LOO-EM` (`m ~ 4`)
-          - `m7_12` (`7 <= |G| <= 12`): medium-group `LOO-EM` (`m ~ 9`)
-          - `m13_18` (`|G| >= 13`): full-prompt within-group `LOO-EM` (`m ~ 18`)
+        all 5 `Codex Round-2` degree bins (`m1`, `m2_6`, `m7_12`, `m13_17`, `m18`) for BOTH `LOO-EM` (`M3`)
+        AND `Exact B3` (`M4` / `M5`, with and without partial-group QDA) using `0` extra Cholesky/SVD fits!
         """
         Xf = np.asarray(X_tr, dtype=np.float64)
         ya = np.asarray(y_tr, dtype=np.int64)
@@ -673,7 +745,17 @@ class ExactTwoFactorLOOEMModel:
         oof_sing_raw = np.zeros((N, C), dtype=np.float64)
         oof_b1_raw = np.zeros((N, C), dtype=np.float64)
         oof_b2_raw = np.zeros((N, C), dtype=np.float64)
+        oof_b3_inc_raw = np.zeros((N, C), dtype=np.float64)
         oof_full_raw = np.zeros((N, C), dtype=np.float64)
+
+        oof_eb3_b1_raw = np.zeros((N, C), dtype=np.float64)
+        oof_eb3_b2_raw = np.zeros((N, C), dtype=np.float64)
+        oof_eb3_b3_raw = np.zeros((N, C), dtype=np.float64)
+        oof_eb3_full_raw = np.zeros((N, C), dtype=np.float64)
+
+        oof_eb3q_b1_raw = np.zeros((N, C), dtype=np.float64)
+        oof_eb3q_b2_raw = np.zeros((N, C), dtype=np.float64)
+        oof_eb3q_b3_raw = np.zeros((N, C), dtype=np.float64)
 
         u_p = len(set(pa.tolist()))
         k_sp = min(int(n_oof_splits), u_p)
@@ -685,6 +767,9 @@ class ExactTwoFactorLOOEMModel:
                 grps_sing_va = [[i] for i in range(len(iva_f))]
                 grps_b1_va = self._build_deterministic_degree_bin_subgroups(pa[iva_f], target_sz=4, min_sz=2, salt=0xA511)
                 grps_b2_va = self._build_deterministic_degree_bin_subgroups(pa[iva_f], target_sz=9, min_sz=6, salt=0xB723)
+                grps_b3_prim, grps_b3_tails = self._build_incomplete_13_17_eval_slices(
+                    pa[iva_f], target_sz=min(15, max(C - 3, 2)), min_sz=min(13, max(C - 5, 2)), max_sz=max(C - 1, 2)
+                )
                 grps_full_va = _prompt_groups_from_pids(pa[iva_f])
 
                 s0_va = self._score_with_pack(None, grps_sing_va, pk_f, M_post=None, use_qda=False, preprojected=pp_va)
@@ -698,6 +783,38 @@ class ExactTwoFactorLOOEMModel:
                 oof_b1_raw[iva_f] = self._score_with_pack(None, grps_b1_va, pk_f, M_post=M0_va, use_qda=True, preprojected=pp_va)
                 oof_b2_raw[iva_f] = self._score_with_pack(None, grps_b2_va, pk_f, M_post=M0_va, use_qda=True, preprojected=pp_va)
                 oof_full_raw[iva_f] = self._score_with_pack(None, grps_full_va, pk_f, M_post=M0_va, use_qda=True, preprojected=pp_va)
+
+                # Score `13..17` incomplete subgroups cleanly for LOO-EM
+                s_b3_va = self._score_with_pack(None, grps_b3_prim, pk_f, M_post=M0_va, use_qda=True, preprojected=pp_va)
+                if grps_b3_tails:
+                    t_grps_only = [g_t for g_t, _ in grps_b3_tails]
+                    s_tail = self._score_with_pack(None, t_grps_only, pk_f, M_post=M0_va, use_qda=True, preprojected=pp_va)
+                    for _, rem_rows in grps_b3_tails:
+                        ri = np.asarray(rem_rows, dtype=np.int64)
+                        s_b3_va[ri] = s_tail[ri]
+                oof_b3_inc_raw[iva_f] = s_b3_va
+
+                # Score Exact-B3 uncalibrated fold unaries (`0` extra Cholesky/SVD fits!)
+                oof_eb3_b1_raw[iva_f] = self._score_b3_raw_with_pack(grps_b1_va, pk_f, pp_va, use_qda_m18=True, use_qda_partial=False)
+                oof_eb3_b2_raw[iva_f] = self._score_b3_raw_with_pack(grps_b2_va, pk_f, pp_va, use_qda_m18=True, use_qda_partial=False)
+                oof_eb3_full_raw[iva_f] = self._score_b3_raw_with_pack(grps_full_va, pk_f, pp_va, use_qda_m18=True, use_qda_partial=False)
+                u_eb3_inc = self._score_b3_raw_with_pack(grps_b3_prim, pk_f, pp_va, use_qda_m18=True, use_qda_partial=False)
+                if grps_b3_tails:
+                    u_tail = self._score_b3_raw_with_pack([g_t for g_t, _ in grps_b3_tails], pk_f, pp_va, use_qda_m18=True, use_qda_partial=False)
+                    for _, rem_rows in grps_b3_tails:
+                        ri = np.asarray(rem_rows, dtype=np.int64)
+                        u_eb3_inc[ri] = u_tail[ri]
+                oof_eb3_b3_raw[iva_f] = u_eb3_inc
+
+                oof_eb3q_b1_raw[iva_f] = self._score_b3_raw_with_pack(grps_b1_va, pk_f, pp_va, use_qda_m18=True, use_qda_partial=True)
+                oof_eb3q_b2_raw[iva_f] = self._score_b3_raw_with_pack(grps_b2_va, pk_f, pp_va, use_qda_m18=True, use_qda_partial=True)
+                uq_eb3_inc = self._score_b3_raw_with_pack(grps_b3_prim, pk_f, pp_va, use_qda_m18=True, use_qda_partial=True)
+                if grps_b3_tails:
+                    uq_tail = self._score_b3_raw_with_pack([g_t for g_t, _ in grps_b3_tails], pk_f, pp_va, use_qda_m18=True, use_qda_partial=True)
+                    for _, rem_rows in grps_b3_tails:
+                        ri = np.asarray(rem_rows, dtype=np.int64)
+                        uq_eb3_inc[ri] = uq_tail[ri]
+                oof_eb3q_b3_raw[iva_f] = uq_eb3_inc
 
         pk_full = self._fit_core_arrays(Xf, ya, pa)
         self.mu_0_ = pk_full["mu_0"]
@@ -723,11 +840,24 @@ class ExactTwoFactorLOOEMModel:
             self.temp_b0_ = self._fit_1d_temp(oof_sing_raw, ya)
             self.temp_b1_ = self._fit_1d_temp(oof_b1_raw, ya)
             self.temp_b2_ = self._fit_1d_temp(oof_b2_raw, ya)
-            self.temp_b3_ = self._fit_1d_temp(oof_full_raw, ya)
+            self.temp_b3_ = self._fit_1d_temp(oof_b3_inc_raw, ya)
+            self.temp_b4_ = self._fit_1d_temp(oof_full_raw, ya)
+
+            self.temp_b3_0_ = self.temp_b0_
+            self.temp_b3_1_ = self._fit_1d_temp(oof_eb3_b1_raw, ya)
+            self.temp_b3_2_ = self._fit_1d_temp(oof_eb3_b2_raw, ya)
+            self.temp_b3_3_ = self._fit_1d_temp(oof_eb3_b3_raw, ya)
+            self.temp_b3_4_ = self._fit_1d_temp(oof_eb3_full_raw, ya)
+
+            self.temp_b3q_1_ = self._fit_1d_temp(oof_eb3q_b1_raw, ya)
+            self.temp_b3q_2_ = self._fit_1d_temp(oof_eb3q_b2_raw, ya)
+            self.temp_b3q_3_ = self._fit_1d_temp(oof_eb3q_b3_raw, ya)
         else:
-            self.temp_b0_ = self.temp_b1_ = self.temp_b2_ = self.temp_b3_ = 1.0
+            self.temp_b0_ = self.temp_b1_ = self.temp_b2_ = self.temp_b3_ = self.temp_b4_ = 1.0
+            self.temp_b3_0_ = self.temp_b3_1_ = self.temp_b3_2_ = self.temp_b3_3_ = self.temp_b3_4_ = 1.0
+            self.temp_b3q_1_ = self.temp_b3q_2_ = self.temp_b3q_3_ = 1.0
         self.temp_sing_ = self.temp_b0_
-        self.temp_full_ = self.temp_b3_
+        self.temp_full_ = self.temp_b4_
 
         def _cal_ctr(arr_r: np.ndarray, t_v: float) -> np.ndarray:
             sc = float(t_v) * arr_r
@@ -736,14 +866,99 @@ class ExactTwoFactorLOOEMModel:
         oof_sing = _cal_ctr(oof_sing_raw, self.temp_b0_)
         oof_b1 = _cal_ctr(oof_b1_raw, self.temp_b1_)
         oof_b2 = _cal_ctr(oof_b2_raw, self.temp_b2_)
-        oof_full = _cal_ctr(oof_full_raw, self.temp_b3_)
+        oof_b3_inc = _cal_ctr(oof_b3_inc_raw, self.temp_b3_)
+        oof_full = _cal_ctr(oof_full_raw, self.temp_b4_)
         self.oof_bins_: Dict[str, np.ndarray] = {
             "m1": oof_sing,
             "m2_6": oof_b1,
             "m7_12": oof_b2,
+            "m13_17": oof_b3_inc,
+            "m18": oof_full,
             "m13_18": oof_full,
         }
+        oof_eb3_full = _cal_ctr(oof_eb3_full_raw, self.temp_b3_4_)
+        self.oof_b3_bins_: Dict[str, np.ndarray] = {
+            "m1": oof_sing,
+            "m2_6": _cal_ctr(oof_eb3_b1_raw, self.temp_b3_1_),
+            "m7_12": _cal_ctr(oof_eb3_b2_raw, self.temp_b3_2_),
+            "m13_17": _cal_ctr(oof_eb3_b3_raw, self.temp_b3_3_),
+            "m18": oof_eb3_full,
+            "m13_18": oof_eb3_full,
+        }
+        self.oof_b3_pqda_bins_: Dict[str, np.ndarray] = {
+            "m1": oof_sing,
+            "m2_6": _cal_ctr(oof_eb3q_b1_raw, self.temp_b3q_1_),
+            "m7_12": _cal_ctr(oof_eb3q_b2_raw, self.temp_b3q_2_),
+            "m13_17": _cal_ctr(oof_eb3q_b3_raw, self.temp_b3q_3_),
+            "m18": oof_eb3_full,
+            "m13_18": oof_eb3_full,
+        }
         return self, oof_sing, oof_full
+
+    def _score_b3_raw_with_pack(
+        self,
+        groups: Sequence[Sequence[int]],
+        pk: Dict[str, Any],
+        preprojected: Tuple[np.ndarray, np.ndarray, np.ndarray],
+        use_qda_m18: bool = True,
+        use_qda_partial: bool = False,
+    ) -> np.ndarray:
+        """Uncalibrated (`t_m = 1.0`) Exact-`B3` fold unary scorer for OOF temperature & stacker fitting (`0` Cholesky fits!)."""
+        C = self.n_classes
+        Vp_all, L_perp_all, Z_perp_can_all = preprojected
+        N = len(L_perp_all)
+        U_out = np.zeros((N, C), dtype=np.float64)
+        if N == 0:
+            return U_out
+        lam_par = pk["lam_par"]
+        lam_perp = float(pk["lam_perp"])
+        m_par = pk["m_par"]
+        m_perp_sq = pk["m_perp_sq"]
+        Vpar_can = pk["Vpar_can"]
+        has_par = pk["V_par"].shape[1] > 0
+        has_q = bool(self.qda_weight > 0.0 and pk["Q_can"].shape[1] > 0)
+        sc_local: Dict[int, Tuple[np.ndarray, float, np.ndarray]] = {}
+        for g in groups:
+            m = len(g)
+            if m == 0:
+                continue
+            ii = np.asarray(g, dtype=np.int64)
+            if m not in sc_local:
+                bp = lam_perp / (1.0 + float(m) * lam_perp)
+                if has_par:
+                    bpar = lam_par / (1.0 + float(m) * lam_par)
+                    qm = -0.5 * (np.sum((m_par * m_par) * (1.0 - bpar)[None, :], axis=1) + (1.0 - bp) * m_perp_sq)
+                else:
+                    bpar = np.zeros(0, dtype=np.float64)
+                    qm = -0.5 * (1.0 - bp) * m_perp_sq
+                sc_local[m] = (bpar, bp, qm)
+            b_par, b_perp, quad_m = sc_local[m]
+            if m == 1:
+                lin = (1.0 - b_perp) * L_perp_all[ii]
+                if has_par:
+                    lin = lin + (Vp_all[ii] * (1.0 - b_par)[None, :]) @ m_par.T
+                sc_r = lin + quad_m[None, :]
+                U_out[ii] = sc_r - np.mean(sc_r, axis=-1, keepdims=True)
+                continue
+            Lp_g = L_perp_all[ii]
+            lin = Lp_g - b_perp * np.sum(Lp_g, axis=0, keepdims=True)
+            if has_par:
+                Vp_g = Vp_all[ii]
+                v_tilde_par = Vp_g - np.sum(Vp_g, axis=0, keepdims=True) * b_par[None, :]
+                lin = lin + v_tilde_par @ m_par.T
+            sc_raw = lin + quad_m[None, :]
+            if has_q and ((use_qda_m18 and m == C) or (use_qda_partial and 2 <= m < C)):
+                Zp_can_g = Z_perp_can_all[ii]
+                z_can = Zp_can_g - b_perp * np.sum(Zp_can_g, axis=0, keepdims=True)
+                if has_par:
+                    z_can = z_can + v_tilde_par @ Vpar_can
+                q_gate = self.qda_weight * (float(m - 1) / float(m + 1))
+                dc_all = z_can[:, None, :] - pk["m_can"][None, :, :]
+                q_res = -0.5 * (np.einsum("mcr,crk,mck->mc", dc_all, pk["qda_dprec"], dc_all) + pk["qda_logdet"][None, :])
+                q_res -= np.mean(q_res, axis=-1, keepdims=True)
+                sc_raw = sc_raw + q_gate * q_res
+            U_out[ii] = sc_raw - np.mean(sc_raw, axis=-1, keepdims=True)
+        return U_out
 
     def precompute_eval_cache(self, X_all: np.ndarray) -> Dict[str, Any]:
         """
@@ -770,8 +985,11 @@ class ExactTwoFactorLOOEMModel:
         Mperp_gram = pk["Mperp_gram"]
         b3_size_cache: Dict[int, Tuple[np.ndarray, float, np.ndarray, float]] = {}
         G_by_m_all: Dict[int, np.ndarray] = {}
+        b3q_size_cache: Dict[int, Tuple[np.ndarray, float, np.ndarray, float]] = {}
+        G_by_m_pqda_all: Dict[int, np.ndarray] = {}
         for m_sz in range(1, C + 5):
-            t_m = self.degree_temperature(m_sz)
+            t_m = self.b3_degree_temperature(m_sz, use_qda_partial=False)
+            tq_m = self.b3_degree_temperature(m_sz, use_qda_partial=True)
             b_perp = lam_perp / (1.0 + float(m_sz) * lam_perp)
             if has_par:
                 b_par = lam_par / (1.0 + float(m_sz) * lam_par)
@@ -783,12 +1001,14 @@ class ExactTwoFactorLOOEMModel:
                 b_par = np.zeros(0, dtype=np.float64)
                 quad_m = -0.5 * (1.0 - b_perp) * m_perp_sq
             b3_size_cache[m_sz] = (b_par, b_perp, quad_m, t_m)
+            b3q_size_cache[m_sz] = (b_par, b_perp, quad_m, tq_m)
             if 2 <= m_sz < C:
                 Gm = b_perp * Mperp_gram
                 if has_par:
                     Gm = Gm + (m_par * b_par[None, :]) @ m_par.T
                 Gm = 0.5 * (Gm + Gm.T)
                 G_by_m_all[m_sz] = t_m * Gm
+                G_by_m_pqda_all[m_sz] = tq_m * Gm
 
         return {
             "Vp_all": Vp_all,
@@ -797,6 +1017,8 @@ class ExactTwoFactorLOOEMModel:
             "S_sing_cal": S_sing_cal,
             "b3_size_cache": b3_size_cache,
             "G_by_m_all": G_by_m_all,
+            "b3q_size_cache": b3q_size_cache,
+            "G_by_m_pqda_all": G_by_m_pqda_all,
         }
 
     def predict_logits(
@@ -852,13 +1074,15 @@ class ExactTwoFactorLOOEMModel:
         groups: Sequence[Sequence[int]],
         use_temp: bool = True,
         use_qda_m18: bool = True,
+        use_qda_partial: bool = False,
         eval_cache: Optional[Dict[str, Any]] = None,
         g_idx: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Dict[int, np.ndarray]]:
         """
         Exact Closed-Form Subset-Dependent Gaussian Prompt Marginalization (`Codex B3` generalized to
         arbitrary full-rank `D` with zero `18 MiB` table and zero `exp(+200)*exp(-200)` cancellation!).
-        Operates directly in exact low-rank `(Vp_all, L_perp_all, Z_perp_can_all)` coordinates (`<= 1e-13` exact!).
+        Operates directly in exact low-rank `(Vp_all, L_perp_all, Z_perp_can_all)` coordinates (`<= 1e-13` exact!),
+        using independent `B3` OOF degree temperatures and optional validation-gated partial-group QDA (`m < C`)!
         """
         pk = self._pack_full_
         C = self.n_classes
@@ -880,8 +1104,10 @@ class ExactTwoFactorLOOEMModel:
             Vp_all = eval_cache["Vp_all"][g_idx]
             L_perp_all = eval_cache["L_perp_all"][g_idx]
             Z_perp_can_all = eval_cache["Z_perp_can_all"][g_idx]
-            cached_sc = eval_cache["b3_size_cache"] if use_temp else None
-            cached_G = eval_cache["G_by_m_all"] if use_temp else None
+            sc_key = "b3q_size_cache" if use_qda_partial else "b3_size_cache"
+            g_key = "G_by_m_pqda_all" if use_qda_partial else "G_by_m_all"
+            cached_sc = eval_cache[sc_key] if use_temp else None
+            cached_G = eval_cache[g_key] if use_temp else None
         else:
             assert X_eval is not None
             N = len(X_eval)
@@ -896,7 +1122,7 @@ class ExactTwoFactorLOOEMModel:
         def _t_eff(m_sz: int) -> float:
             if not use_temp:
                 return 1.0
-            return self.degree_temperature(m_sz)
+            return self.b3_degree_temperature(m_sz, use_qda_partial=use_qda_partial)
 
         size_cache: Dict[int, Tuple[np.ndarray, float, np.ndarray, float]] = {}
         sing_rows: List[int] = []
@@ -961,12 +1187,17 @@ class ExactTwoFactorLOOEMModel:
                 v_tilde_par = Vp_g - z_sig_par * b_par[None, :]
                 lin = lin + v_tilde_par @ m_par.T
             sc_raw = lin + quad_m[None, :]
-            if use_qda_m18 and m == C and self.qda_weight > 0.0 and pk["Q_can"].shape[1] > 0:
+            apply_q = bool(
+                self.qda_weight > 0.0
+                and pk["Q_can"].shape[1] > 0
+                and ((use_qda_m18 and m == C) or (use_qda_partial and 2 <= m < C))
+            )
+            if apply_q:
                 Zp_can_g = Z_perp_can_all[ii]
                 z_can = Zp_can_g - b_perp * np.sum(Zp_can_g, axis=0, keepdims=True)
                 if has_par:
                     z_can = z_can + v_tilde_par @ Vpar_can
-                q_gate = self.qda_weight * (float(C - 1) / float(C + 1))
+                q_gate = self.qda_weight * (float(m - 1) / float(m + 1))
                 dc_all = z_can[:, None, :] - pk["m_can"][None, :, :]
                 q_res = -0.5 * (np.einsum("mcr,crk,mck->mc", dc_all, pk["qda_dprec"], dc_all) + pk["qda_logdet"][None, :])
                 q_res -= np.mean(q_res, axis=-1, keepdims=True)
@@ -2321,14 +2552,16 @@ def fit_tr_oof_simplex_blender(
     return w_hat, beta_hat
 
 
-def degree_bin_key(m_sz: int) -> str:
+def degree_bin_key(m_sz: int, n_classes: int = 18) -> str:
     if m_sz <= 1:
         return "m1"
     if m_sz <= 6:
         return "m2_6"
     if m_sz <= 12:
         return "m7_12"
-    return "m13_18"
+    if m_sz < int(n_classes):
+        return "m13_17"
+    return "m18"
 
 
 def fit_degree_binned_eb_stacker(
@@ -2336,30 +2569,34 @@ def fit_degree_binned_eb_stacker(
     order_list: Sequence[str],
     y_tr: np.ndarray,
     prior_weights: Sequence[float],
+    oof_attr: str = "oof_bins_",
 ) -> Dict[str, Any]:
     """
-    `Codex M3.3` Degree-Binned Empirical-Bayes Stacker across `|G| = 1`, `2..6`, `7..12`, `>= 13`!
-    Uses zero-capable simplex on `|G| = 1` + a shared multi-row base simplex `w_base` across `2..18`
-    with strongly regularized (`lam_l2 = 0.22`) per-bin deviations so 81 training prompts never overfit!
+    `Codex Round-2 Rank #1` 5-Bin Degree-Binned Empirical-Bayes Stacker across
+    `|G| in {1, 2..6, 7..12, 13..17, 18}`!
+    Supports independent stacking of `LOO-EM` (`oof_attr="oof_bins_"`) vs `Exact B3`
+    (`oof_attr="oof_b3_bins_"` or `"oof_b3_pqda_bins_"`), all regularized toward shared multi-row `w_base`!
     """
     ya = np.asarray(y_tr, dtype=np.int64)
     K = len(order_list)
-    oof_m1 = [models_dict[t].oof_bins_["m1"] for t in order_list]
-    oof_2_6 = [models_dict[t].oof_bins_["m2_6"] for t in order_list]
-    oof_7_12 = [models_dict[t].oof_bins_["m7_12"] for t in order_list]
-    oof_13_18 = [models_dict[t].oof_bins_["m13_18"] for t in order_list]
+    oof_m1 = [getattr(models_dict[t], oof_attr)["m1"] for t in order_list]
+    oof_2_6 = [getattr(models_dict[t], oof_attr)["m2_6"] for t in order_list]
+    oof_7_12 = [getattr(models_dict[t], oof_attr)["m7_12"] for t in order_list]
+    oof_13_17 = [getattr(models_dict[t], oof_attr)["m13_17"] for t in order_list]
+    oof_18 = [getattr(models_dict[t], oof_attr)["m18"] for t in order_list]
 
     w_m1, b_m1 = fit_tr_oof_simplex_blender(oof_m1, ya, prior_weights=prior_weights, lam_l2=0.08)
 
-    # Shared multi-row base simplex across stacked `(m2_6, m7_12, m13_18)` OOF predictions
-    oof_multi_cat = [np.vstack([oof_2_6[k], oof_7_12[k], oof_13_18[k]]) for k in range(K)]
-    y_multi_cat = np.concatenate([ya, ya, ya])
+    # Shared multi-row base simplex across stacked `(m2_6, m7_12, m13_17, m18)` OOF predictions
+    oof_multi_cat = [np.vstack([oof_2_6[k], oof_7_12[k], oof_13_17[k], oof_18[k]]) for k in range(K)]
+    y_multi_cat = np.concatenate([ya, ya, ya, ya])
     w_base, _ = fit_tr_oof_simplex_blender(oof_multi_cat, y_multi_cat, prior_weights=prior_weights, lam_l2=0.10)
     base_prior = 0.80 * w_base + 0.20 * (np.asarray(prior_weights, dtype=np.float64) / max(float(np.sum(prior_weights)), 1e-8))
 
     w_2_6, b_2_6 = fit_tr_oof_simplex_blender(oof_2_6, ya, prior_weights=base_prior, lam_l2=0.22, prune_tol=0.008)
     w_7_12, b_7_12 = fit_tr_oof_simplex_blender(oof_7_12, ya, prior_weights=base_prior, lam_l2=0.22, prune_tol=0.008)
-    w_13_18, b_13_18 = fit_tr_oof_simplex_blender(oof_13_18, ya, prior_weights=base_prior, lam_l2=0.18, prune_tol=0.008)
+    w_13_17, b_13_17 = fit_tr_oof_simplex_blender(oof_13_17, ya, prior_weights=base_prior, lam_l2=0.20, prune_tol=0.008)
+    w_18, b_18 = fit_tr_oof_simplex_blender(oof_18, ya, prior_weights=base_prior, lam_l2=0.18, prune_tol=0.008)
 
     def _blend_oof(w_v: np.ndarray, b_v: float, streams: Sequence[np.ndarray]) -> np.ndarray:
         out = float(b_v) * sum(float(w_v[i]) * streams[i] for i in range(K) if float(w_v[i]) > 0.0)
@@ -2367,21 +2604,65 @@ def fit_degree_binned_eb_stacker(
             out = np.zeros_like(streams[0])
         return out - np.mean(out, axis=-1, keepdims=True)
 
+    bl_18 = _blend_oof(w_18, b_18, oof_18)
     return {
         "weights": {
             "m1": (w_m1, b_m1),
             "m2_6": (w_2_6, b_2_6),
             "m7_12": (w_7_12, b_7_12),
-            "m13_18": (w_13_18, b_13_18),
+            "m13_17": (w_13_17, b_13_17),
+            "m18": (w_18, b_18),
+            "m13_18": (w_18, b_18),
         },
         "w_base_multi": w_base,
         "oof_blended": {
             "m1": _blend_oof(w_m1, b_m1, oof_m1),
             "m2_6": _blend_oof(w_2_6, b_2_6, oof_2_6),
             "m7_12": _blend_oof(w_7_12, b_7_12, oof_7_12),
-            "m13_18": _blend_oof(w_13_18, b_13_18, oof_13_18),
+            "m13_17": _blend_oof(w_13_17, b_13_17, oof_13_17),
+            "m18": bl_18,
+            "m13_18": bl_18,
         },
     }
+
+
+def select_fold_local_zwhite_rank_cap(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    p_tr: Sequence[Any],
+    n_classes: int = 18,
+    cand_dims: Sequence[int] = (96, 192, 384),
+    hard_max_dim: int = 384,
+) -> Optional[int]:
+    """
+    `Codex Round-2 Rank #1`: Selects optimal fold-local FWL-preserving SVD rank cap `k in {96, 192, 384}`
+    (strictly `<= min(D, hard_max_dim)`, `0` `va_r/te_r` touch!) via fast 3-fold `tr_r`-only OOF NLL so
+    `N_tr < D` FWL covariance dilution (e.g. `1,536-D` Phase-3 BERT) can never occur!
+    """
+    D = int(X_tr.shape[1])
+    eff_cap = min(D, int(hard_max_dim))
+    cands = sorted({int(d) for d in cand_dims if 18 <= int(d) <= eff_cap} | {eff_cap})
+    if len(cands) <= 1:
+        return None if cands[0] >= D else int(cands[0])
+
+    ya = np.asarray(y_tr, dtype=np.int64)
+    idx_n = np.arange(len(ya), dtype=np.int64)
+    best_k = eff_cap
+    best_nll = float("inf")
+    # Evaluate largest admissible cap `eff_cap` first as baseline; prefer smaller `k` only if OOF NLL improves!
+    for k_c in reversed(cands):
+        m_c = ExactTwoFactorLOOEMModel(n_classes=n_classes, beta_attn=0.0, qda_weight=0.18, max_pca_dim=(None if k_c >= D else k_c))
+        _, oof_s, oof_f = m_c.fit_with_oof(X_tr, ya, p_tr, n_oof_splits=3)
+        nll_s = -float(np.mean(log_softmax(oof_s, axis=1)[idx_n, ya]))
+        nll_f = -float(np.mean(log_softmax(oof_f, axis=1)[idx_n, ya]))
+        score_c = 0.35 * nll_s + 0.65 * nll_f
+        if k_c == eff_cap:
+            best_nll = score_c
+            best_k = k_c
+        elif score_c <= best_nll - 5e-4:
+            best_nll = score_c
+            best_k = k_c
+    return None if best_k >= D else int(best_k)
 
 
 def fit_fold_whitened_domain_adapter(
@@ -2738,19 +3019,39 @@ def run_stage_m_self_tests(seed: int = 20261230) -> Dict[str, Any]:
         dp_fast_vs_ref_err = max(dp_fast_vs_ref_err, float(np.max(np.abs(M_multi_fast[ps_i] - M_ref_i))))
     assert dp_fast_vs_ref_err <= 1e-12, f"Fast/Shared-F DP vs NumPy ref mismatch: {dp_fast_vs_ref_err}"
 
-    # 11. Eval-Cache Parity (including Attention + QDA!) & Zero-Weight Simplex Fallback Check (`Codex 2.2`!)
+    # 11. Eval-Cache Parity (including Attention + QDA + Partial-Group B3 QDA!) & Zero-Weight Simplex Fallback Check (`Codex 2.2`!)
     ev_cache = mdl_attn.precompute_eval_cache(X_tr[:40])
     g_sub_idx = np.arange(5, 36, dtype=np.int64)
     S_uncached = mdl_attn.predict_logits(X_tr[g_sub_idx], grps_uneven, M_post=M_sub)
     S_cached = mdl_attn.predict_logits(None, grps_uneven, M_post=M_sub, eval_cache=ev_cache, g_idx=g_sub_idx)
     U_uncached, G_uncached = mdl_attn.compute_exact_b3_unary_and_gram(X_tr[g_sub_idx], grps_uneven, use_temp=True)
     U_cached, G_cached = mdl_attn.compute_exact_b3_unary_and_gram(None, grps_uneven, use_temp=True, eval_cache=ev_cache, g_idx=g_sub_idx)
+    Uq_unc, Gq_unc = mdl_attn.compute_exact_b3_unary_and_gram(X_tr[g_sub_idx], grps_uneven, use_temp=True, use_qda_partial=True)
+    Uq_cac, Gq_cac = mdl_attn.compute_exact_b3_unary_and_gram(None, grps_uneven, use_temp=True, use_qda_partial=True, eval_cache=ev_cache, g_idx=g_sub_idx)
     eval_cache_err = max(
         float(np.max(np.abs(S_uncached - S_cached))),
         float(np.max(np.abs(U_uncached - U_cached))),
+        float(np.max(np.abs(Uq_unc - Uq_cac))),
         max(float(np.max(np.abs(G_uncached[mk] - G_cached[mk]))) for mk in G_uncached),
+        max(float(np.max(np.abs(Gq_unc[mk] - Gq_cac[mk]))) for mk in Gq_unc),
     )
     assert eval_cache_err <= 1e-12, f"Eval-cache parity mismatch: {eval_cache_err}"
+
+    # 12. 5-Bin Degree-Binned EB (`1, 2..6, 7..12, 13..17, 18`) + Fold-Local `N < D` FWL-Preserving SVD Rank-Cap Check!
+    assert [degree_bin_key(m_k, C) for m_k in (1, 4, 10, 15, 18)] == ["m1", "m2_6", "m7_12", "m13_17", "m18"]
+    st5_loo = fit_degree_binned_eb_stacker({"a": mdl, "b": mdl_attn}, ["a", "b"], y_tr, [0.5, 0.5], oof_attr="oof_bins_")
+    st5_b3 = fit_degree_binned_eb_stacker({"a": mdl, "b": mdl_attn}, ["a", "b"], y_tr, [0.5, 0.5], oof_attr="oof_b3_bins_")
+    assert all(bk in st5_loo["weights"] and bk in st5_b3["weights"] for bk in ("m1", "m2_6", "m7_12", "m13_17", "m18"))
+    X_highd_nd = np.hstack([X_tr[:360], rng.normal(0.0, 1.0, size=(360, 396))])  # D=420 > 5-fold N_itr=288!
+    cap_sel = select_fold_local_zwhite_rank_cap(X_highd_nd, y_tr[:360], p_tr[:360], n_classes=C, cand_dims=(96, 192, 384), hard_max_dim=384)
+    assert cap_sel is not None and cap_sel <= 384
+    mdl_cap = ExactTwoFactorLOOEMModel(n_classes=C, max_pca_dim=cap_sel).fit_with_oof(X_highd_nd, y_tr[:360], p_tr[:360], n_oof_splits=5)[0]
+    ev_cap = mdl_cap.precompute_eval_cache(X_highd_nd[:36])
+    rank_cap_cache_err = float(np.max(np.abs(
+        mdl_cap.predict_logits(X_highd_nd[:31], grps_uneven, M_post=M_sub)
+        - mdl_cap.predict_logits(None, grps_uneven, M_post=M_sub, eval_cache=ev_cap, g_idx=np.arange(31, dtype=np.int64))
+    )))
+    assert rank_cap_cache_err <= 1e-12, f"Rank-cap eval_cache parity failed: {rank_cap_cache_err}"
 
     S_strong = np.zeros((180, C), dtype=np.float64)
     y_sp = np.tile(np.arange(C, dtype=np.int64), 10)

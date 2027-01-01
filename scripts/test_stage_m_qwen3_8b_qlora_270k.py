@@ -1133,6 +1133,138 @@ class StageMQwen38BPhase0Tests(unittest.TestCase):
                 self.assertTrue(np.array_equal(st_p2.row_rivals, st_ref.row_rivals))
                 self.assertLess(float(np.max(np.abs(st_p2.C_live - st_ref.C_live))), 1.0e-7)
 
+    def test_10_reader_b_plus_12views_zwhite_svd_cap_manifest_and_reload_parity(self) -> None:
+        """
+        `#456` `Reader B+` Verification:
+          1. `select_reader_b_layer_indices(36) == (24, 30, 36)` and `select_reader_b_extra_eval_layer_indices(36) == (6, 15)`.
+          2. `build_reader_view_names` produces exact 12 canonical view names (`9` `[last, mean, att]` across `[24, 30, 36]`
+             + `z_norm` + `[L6_eval_mean, L15_eval_mean]`), 10 views when `extra_eval_layers=()`, and 3 views for `reader_a`.
+          3. `fit_openpool_multiview_head_on_disjoint_partition` handles all 12 views (including high-D `> 768` early/mid
+             views like `L6_eval_mean` / `L15_eval_mean`), caps concatenated `Z_white` (`12 * 48 = 576-D`) strictly to
+             `<= 384-D` (`384-D`), persists `view_names` & `extra_eval_layers` into `openpool_multiview_head.npz` with
+             `allow_pickle=False`, and replays `logits_ens`, `P_pairs28_ens`, and `Z_white` within `< 1e-5` (and single-row
+             == batch `< 1e-5`).
+          4. `verify_all_reader_b_plus_reload_parities` passes when all 12 views, `S_pr`, `logits_ens`, `P_pairs28_ens`,
+             and `Z_white` satisfy `max_abs_diff < 1e-4` & `min_row_cosine > 0.999`, and fails closed if any single view
+             (e.g. view 11 `L15_eval_mean`) or `Z_white` violates `< 1e-4` or `min_row_cosine > 0.999`.
+        """
+        main_layers = qm.select_reader_b_layer_indices(36)
+        extra_layers = qm.select_reader_b_extra_eval_layer_indices(36)
+        self.assertEqual(main_layers, (24, 30, 36))
+        self.assertEqual(extra_layers, (6, 15))
+
+        vnames_12 = qm.build_reader_view_names("reader_b", main_layers, extra_layers)
+        self.assertEqual(
+            vnames_12,
+            (
+                "L24_last", "L24_mean", "L24_att",
+                "L30_last", "L30_mean", "L30_att",
+                "L36_last", "L36_mean", "L36_att",
+                "z_norm",
+                "L6_eval_mean", "L15_eval_mean",
+            ),
+        )
+        self.assertEqual(len(vnames_12), 12)
+        self.assertEqual(vnames_12.index("z_norm"), 9)
+        self.assertEqual(len(qm.build_reader_view_names("reader_b", main_layers, ())), 10)
+        self.assertEqual(qm.build_reader_view_names("reader_a", main_layers, extra_layers), ("L36_last", "L36_mean", "z_norm"))
+
+        # CLI defaults enable extra_eval_layers=True and max_zwhite_dim=384; --no-extra-eval-layers disables them
+        ap = qm.build_arg_parser()
+        d_args = ap.parse_args([])
+        self.assertTrue(d_args.extra_eval_layers)
+        self.assertEqual(d_args.max_zwhite_dim, 384)
+        no_ex_args = ap.parse_args(["--no-extra-eval-layers", "--max-zwhite-dim", "192"])
+        self.assertFalse(no_ex_args.extra_eval_layers)
+        self.assertEqual(no_ex_args.max_zwhite_dim, 192)
+
+        # Simulate 12 views: 9 x 64-D projected views + 1 x 96-D z_norm + 2 x 896-D (> 768 high-D!) L6/L15 views
+        # Total raw whitened dim = 12 * 48 = 576-D (> 384) with n_hf = 540 (> 384) -> MUST be SVD-capped to exact 384-D!
+        rng = np.random.default_rng(20261231)
+        n_hf, n_comp = 540, 16
+        y_hf = np.tile(np.arange(18, dtype=np.int64), n_hf // 18)
+        p_hf = np.array([f"pg_{i // 6}" for i in range(n_hf)], dtype=object)
+        view_dims = [64] * 9 + [96, 896, 896]
+        views_hf: List[np.ndarray] = []
+        views_comp: List[np.ndarray] = []
+        for vd in view_dims:
+            cls_sig = rng.standard_normal((18, vd)).astype(np.float32) * 0.6
+            views_hf.append(cls_sig[y_hf] + 0.20 * rng.standard_normal((n_hf, vd)).astype(np.float32))
+            views_comp.append(rng.standard_normal((n_comp, vd)).astype(np.float32) + 0.1)
+        S_hf = rng.standard_normal((n_hf, 18)).astype(np.float32)
+        S_comp = rng.standard_normal((n_comp, 18)).astype(np.float32)
+        P28_comp = rng.standard_normal((n_comp, 28)).astype(np.float32)
+
+        fit_12 = qm.fit_openpool_multiview_head_on_disjoint_partition(
+            views_hf, S_hf, y_hf, p_hf, views_comp, S_comp,
+            n_classes=18, max_zwhite_dim=384, view_names=vnames_12, extra_eval_layers=extra_layers,
+        )
+        self.assertEqual(fit_12["Z_white_comp"].shape, (n_comp, 384))
+        self.assertIn("head_fit_oof_plda_equal_acc_pct", fit_12)
+        self.assertIn("head_fit_oof_crossview_acc_pct", fit_12)
+        self.assertIn("head_fit_oof_qda_acc_pct", fit_12)
+
+        pack_12 = dict(fit_12["offline_head_pack"])
+        pack_12["rms_p28_neu"] = np.array([1.0], dtype=np.float64)
+        pack_12["neural_p28_weight"] = np.array([0.0], dtype=np.float64)
+        self.assertEqual(int(pack_12["zwhite_use_cap"][0]), 1)
+        self.assertEqual(pack_12["zwhite_P"].shape, (12 * 48, 384))
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            npz_p = os.path.join(tmpd, "openpool_multiview_head.npz")
+            np.savez_compressed(npz_p, **pack_12)
+            # MUST load cleanly with allow_pickle=False!
+            with np.load(npz_p, allow_pickle=False) as dz:
+                disk_12 = {k: np.asarray(dz[k]) for k in dz.files}
+
+        self.assertEqual(tuple(str(x) for x in disk_12["view_names"].tolist()), vnames_12)
+        self.assertEqual(tuple(int(x) for x in disk_12["extra_eval_layers"].tolist()), (6, 15))
+        self.assertEqual(int(disk_12["z_white_dim"][0]), 384)
+
+        rep_ref = qm.predict_openpool_multiview_from_pack(disk_12, views_comp, S_comp, P28_comp)
+        self.assertEqual(rep_ref["Z_white"].shape, (n_comp, 384))
+        self.assertLess(float(np.max(np.abs(rep_ref["logits_ens"] - fit_12["comp_logits_fused"]))), 1.0e-5)
+        self.assertLess(float(np.max(np.abs(rep_ref["P_pairs28_ens"] - fit_12["P_comp_28"]))), 1.0e-5)
+        self.assertLess(float(np.max(np.abs(rep_ref["Z_white"] - fit_12["Z_white_comp"]))), 1.0e-5)
+
+        # Single-row == batch parity across logits_ens, P_pairs28_ens, AND 384-D Z_white
+        rep_1 = qm.predict_openpool_multiview_from_pack(disk_12, [v[:1] for v in views_comp], S_comp[:1], P28_comp[:1])
+        self.assertLess(float(np.max(np.abs(rep_1["Z_white"][0] - rep_ref["Z_white"][0]))), 1.0e-5)
+
+        # Strict 12-view + logits_ens + P_pairs28_ens + Z_white fresh-reload parity check
+        views_pr_clean = [v.copy() + 1.0e-6 for v in views_comp]
+        S_pr_clean = S_comp.copy() + 1.0e-6
+        rep_pr_clean = qm.predict_openpool_multiview_from_pack(disk_12, views_pr_clean, S_pr_clean, P28_comp)
+        par_pass = qm.verify_all_reader_b_plus_reload_parities(
+            S_pr=S_pr_clean, views_pr=views_pr_clean, rep_pr=rep_pr_clean,
+            S_ref=S_comp, views_ref=views_comp, rep_ref=rep_ref,
+            view_names=vnames_12, max_diff_tol=1.0e-4, min_cos_tol=0.999,
+        )
+        self.assertTrue(par_pass["passed"])
+        self.assertEqual(len(par_pass["per_view"]), 12)
+
+        # Corrupt ONLY view 11 (`L15_eval_mean`) by 3e-4 -> verify_all_reader_b_plus_reload_parities MUST fail closed!
+        views_bad_v11 = [v.copy() for v in views_comp]
+        views_bad_v11[11][0, 0] += 3.0e-4
+        par_fail_v11 = qm.verify_all_reader_b_plus_reload_parities(
+            S_pr=S_comp, views_pr=views_bad_v11, rep_pr=rep_ref,
+            S_ref=S_comp, views_ref=views_comp, rep_ref=rep_ref,
+            view_names=vnames_12, max_diff_tol=1.0e-4, min_cos_tol=0.999,
+        )
+        self.assertFalse(par_fail_v11["passed"])
+        self.assertFalse(par_fail_v11["per_view"]["L15_eval_mean"]["passed"])
+
+        # Corrupt Z_white by 3e-4 -> verify_all_reader_b_plus_reload_parities MUST fail closed!
+        rep_bad_zw = dict(rep_ref)
+        rep_bad_zw["Z_white"] = rep_ref["Z_white"].copy()
+        rep_bad_zw["Z_white"][0, 0] += 3.0e-4
+        par_fail_zw = qm.verify_all_reader_b_plus_reload_parities(
+            S_pr=S_comp, views_pr=views_comp, rep_pr=rep_bad_zw,
+            S_ref=S_comp, views_ref=views_comp, rep_ref=rep_ref,
+            view_names=vnames_12, max_diff_tol=1.0e-4, min_cos_tol=0.999,
+        )
+        self.assertFalse(par_fail_zw["passed"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

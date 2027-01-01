@@ -204,6 +204,43 @@ def select_reader_b_layer_indices(num_hidden_layers: int) -> Tuple[int, int, int
     return l1, l2, n_l
 
 
+def select_reader_b_extra_eval_layer_indices(num_hidden_layers: int) -> Tuple[int, int]:
+    """
+    `#456` `Reader B+`: Returns 1-indexed `(L_{1/6}, L_{5/12})`, e.g. `(6, 15)` on 36-layer Qwen3-8B,
+    for zero-extra-forward detached eval-only streaming mean-pooled hooks.
+    """
+    n_l = max(1, int(num_hidden_layers))
+    e1 = max(1, min(n_l, int(round(float(n_l) / 6.0))))
+    e2 = max(1, min(n_l, int(round((5.0 * float(n_l)) / 12.0))))
+    if e2 == e1 and n_l >= 2:
+        e2 = min(n_l, e1 + 1)
+    return e1, e2
+
+
+def build_reader_view_names(
+    pool_mode: str,
+    main_layers: Sequence[int],
+    extra_eval_layers: Sequence[int] = (),
+) -> Tuple[str, ...]:
+    """
+    `#456` `Reader B+`: Canonical analytical view names:
+      - `reader_a`: `(L36_last, L36_mean, z_norm)` (3 views).
+      - `reader_b`: 9 projected `(last, mean, att)` views across `(L24, L30, L36)` + `z_norm` (10 views)
+        + optional detached eval-only streaming mean views `(L6_eval_mean, L15_eval_mean)` (12 views).
+    """
+    if str(pool_mode) == "reader_a":
+        l_fin = int(main_layers[-1])
+        return (f"L{l_fin}_last", f"L{l_fin}_mean", "z_norm")
+    names: List[str] = []
+    for l_i in main_layers:
+        li = int(l_i)
+        names.extend([f"L{li}_last", f"L{li}_mean", f"L{li}_att"])
+    names.append("z_norm")
+    for e_i in extra_eval_layers:
+        names.append(f"L{int(e_i)}_eval_mean")
+    return tuple(names)
+
+
 def maybe_byte_preserving_crop_70_10_10_10(
     text: str,
     rng: np.random.Generator,
@@ -654,15 +691,45 @@ def fit_openpool_two_factor_mirror_plda_view(
     alpha_shrink: float = 0.14,
     beta_prompt: float = 2.4,
     d_white: int = 48,
+    max_internal_dim: int = 768,
 ) -> Dict[str, np.ndarray]:
     Xp = stage_m_spow75_unit_l2_rows(X_pool).astype(np.float64)
-    _, D = Xp.shape
+    _, D_orig = Xp.shape
     mu_0 = np.mean(Xp, axis=0, keepdims=True)
     Xc = Xp - mu_0
     p_cnt = np.bincount(p_inv_pool)
     n_pg = len(p_cnt)
 
     mu_cls, Xw, _yw, res_e = _solve_exact_fwl_centroids(Xc, y_pool, p_inv_pool, n_classes=n_classes)
+    Q_pre: Optional[np.ndarray] = None
+    if D_orig > int(max_internal_dim):
+        # Losslessly preserve all exact FWL centroid directions + top within-prompt residual SVD axes (<= 512-D)
+        k_pre = min(512, int(max_internal_dim), D_orig)
+        _, s_m, vt_m = np.linalg.svd(mu_cls, full_matrices=False)
+        k_m = int(np.sum(s_m > 1e-8 * max(float(s_m[0]) if len(s_m) else 0.0, 1e-12)))
+        Q_m = vt_m[:k_m].T if k_m > 0 else np.zeros((D_orig, 0), dtype=np.float64)
+        need_pre = max(0, k_pre - Q_m.shape[1])
+        if need_pre > 0 and len(res_e) > 0:
+            step_sub = max(1, len(res_e) // 2048)
+            res_sub = res_e[::step_sub]
+            res_orth = res_sub - (res_sub @ Q_m) @ Q_m.T if Q_m.shape[1] > 0 else res_sub
+            _, s_o, vt_o = np.linalg.svd(res_orth, full_matrices=False)
+            k_o = min(need_pre, int(np.sum(s_o > 1e-6 * max(float(s_o[0]) if len(s_o) else 0.0, 1e-12))))
+            if k_o > 0:
+                E_orth = vt_o[:k_o].T
+                E_orth = E_orth - Q_m @ (Q_m.T @ E_orth) if Q_m.shape[1] > 0 else E_orth
+                Q_e, _ = np.linalg.qr(E_orth, mode="reduced")
+                Q_pre = np.hstack([Q_m, Q_e[:, :k_o]]) if Q_m.shape[1] > 0 else Q_e[:, :k_o]
+            else:
+                Q_pre = Q_m[:, :k_pre]
+        else:
+            Q_pre = Q_m[:, :k_pre]
+        Xc = Xc @ Q_pre
+        mu_cls = mu_cls @ Q_pre
+        Xw = Xw @ Q_pre
+        res_e = res_e @ Q_pre
+
+    D = Xc.shape[1]
     dof_scale = float(len(Xw)) / float(max(len(Xw) - int(np.sum(p_cnt >= 2)), 1))
     S_E = ((res_e.T @ res_e) / float(max(len(Xw), 1))) * dof_scale
     tr_e = max(float(np.trace(S_E)) / float(D), 1e-5)
@@ -704,24 +771,26 @@ def fit_openpool_two_factor_mirror_plda_view(
 
     k_target = min(int(d_white), D)
     need_r = max(0, k_target - Q_cur.shape[1])
-    if need_r > 0:
-        k_resid = min(max(int(d_white), 28), D)
-        _, e_res = eigh(0.5 * (S_E + S_E.T))
-        E_top = e_res[:, -k_resid:][:, ::-1]
-        Ep = E_top - Q_cur @ (Q_cur.T @ E_top) if Q_cur.shape[1] > 0 else E_top
-        ep_nrm = np.linalg.norm(Ep, axis=0)
-        keep_e = ep_nrm > 1e-6
-        if np.any(keep_e):
-            U3, s3, _ = np.linalg.svd(Ep[:, keep_e] / ep_nrm[keep_e][None, :], full_matrices=False)
-            k3 = min(need_r, int(np.sum(s3 > 1e-5 * max(float(s3[0]), 1e-12))))
-            if k3 > 0:
-                Q_cur = np.hstack([Q_cur, U3[:, :k3]]) if Q_cur.shape[1] > 0 else U3[:, :k3]
+    if need_r > 0 and len(res_e) > 0:
+        step_r = max(1, len(res_e) // 2048)
+        res_sub_r = res_e[::step_r]
+        res_p = res_sub_r - (res_sub_r @ Q_cur) @ Q_cur.T if Q_cur.shape[1] > 0 else res_sub_r
+        _, s3, vt3 = np.linalg.svd(res_p, full_matrices=False)
+        k3 = min(need_r, int(np.sum(s3 > 1e-5 * max(float(s3[0]) if len(s3) else 0.0, 1e-12))))
+        if k3 > 0:
+            E_top = vt3[:k3].T
+            E_top = E_top - Q_cur @ (Q_cur.T @ E_top) if Q_cur.shape[1] > 0 else E_top
+            Q3, _ = np.linalg.qr(E_top, mode="reduced")
+            Q_cur = np.hstack([Q_cur, Q3[:, :k3]]) if Q_cur.shape[1] > 0 else Q3[:, :k3]
 
     Q_b = Q_cur[:, :k_target]
     k_w = Q_b.shape[1]
     C_sub = Q_b.T @ Sigma_marg @ Q_b + 1e-6 * np.eye(k_w)
     L_c = cholesky(C_sub, lower=True)
     P_white = solve(L_c, Q_b.T, lower=True).T
+    if Q_pre is not None:
+        W = Q_pre @ W
+        P_white = Q_pre @ P_white
     return {
         "mu_0": mu_0.astype(np.float32),
         "W": W.astype(np.float32),
@@ -736,7 +805,7 @@ def predict_openpool_two_factor_view(pack: Dict[str, np.ndarray], X_eval: np.nda
     logits = Xc @ pack["W"].astype(np.float64) + pack["b"].astype(np.float64)[None, :]
     logits -= np.mean(logits, axis=-1, keepdims=True)
     z_w = Xc @ pack["P_white"].astype(np.float64)
-    return logits.astype(np.float32), z_w.astype(np.float16)
+    return logits.astype(np.float32), z_w.astype(np.float32)
 
 
 def fit_rank_capped_chernoff_qda(
@@ -827,6 +896,89 @@ def blend_stage_m_p28_predictions(
     return blended, w_neu
 
 
+def fit_supervised_zwhite_svd_cap(
+    Z_raw: np.ndarray,
+    y_pool: np.ndarray,
+    p_inv_pool: np.ndarray,
+    max_dim: int = 384,
+    n_classes: int = 18,
+) -> Dict[str, np.ndarray]:
+    """
+    `#456` / Codex Idea 5: Compresses concatenated multi-view `Z_white` (e.g. `12 x 48 = 576-D`)
+    into `<= max_dim` (`384-D`) strictly on `head_fit` (or fold-local `itr`) so downstream
+    Stage-M FWL (`N_tr = 1,457 >> 384`) never suffers `N_tr < D` covariance dilution while
+    retaining 100% of cross-view FWL class & 28-pair axes + top within-prompt residual SVD axes.
+    """
+    Zf = np.asarray(Z_raw, dtype=np.float64)
+    _, D = Zf.shape
+    cap = max(18, int(max_dim))
+    if D <= cap:
+        return {
+            "zwhite_use_cap": np.array([0], dtype=np.int32),
+            "zwhite_mu": np.zeros((1, D), dtype=np.float32),
+            "zwhite_P": np.eye(D, dtype=np.float32),
+        }
+
+    mu_z = np.mean(Zf, axis=0, keepdims=True)
+    Zc = Zf - mu_z
+    mu_cls, Xw, _yw, res_e = _solve_exact_fwl_centroids(Zc, y_pool, p_inv_pool, n_classes=n_classes)
+    p_cnt = np.bincount(p_inv_pool)
+    dof_sc = float(len(Xw)) / float(max(len(Xw) - int(np.sum(p_cnt >= 2)), 1))
+    S_E = ((res_e.T @ res_e) / float(max(len(Xw), 1))) * dof_sc
+    tr_e = max(float(np.trace(S_E)) / float(D), 1e-5)
+    Sigma_E = 0.86 * S_E + (0.14 * tr_e + 1e-5) * np.eye(D, dtype=np.float64)
+
+    W_cls = solve(Sigma_E, mu_cls.T, assume_a="pos")
+    wc_nrm = np.maximum(np.linalg.norm(W_cls, axis=0, keepdims=True), 1e-12)
+    U1, s1, _ = np.linalg.svd(W_cls / wc_nrm, full_matrices=False)
+    k1 = int(np.sum(s1 > 1e-5 * max(float(s1[0]) if len(s1) else 0.0, 1e-12)))
+    Q_cur = U1[:, :k1] if k1 > 0 else np.zeros((D, 0), dtype=np.float64)
+
+    if n_classes >= 18 and D > 18:
+        pair_diffs = np.column_stack([mu_cls[ca] - mu_cls[cb] for ca, cb in INTRA_28_PAIRS])
+        W_p28 = solve(Sigma_E, pair_diffs, assume_a="pos")
+        Wp = W_p28 - Q_cur @ (Q_cur.T @ W_p28) if Q_cur.shape[1] > 0 else W_p28
+        wp_nrm = np.linalg.norm(Wp, axis=0)
+        keep_p = wp_nrm > 1e-6
+        if np.any(keep_p):
+            U2, s2, _ = np.linalg.svd(Wp[:, keep_p] / wp_nrm[keep_p][None, :], full_matrices=False)
+            k2 = int(np.sum(s2 > 1e-5 * max(float(s2[0]), 1e-12)))
+            if k2 > 0:
+                Q_cur = np.hstack([Q_cur, U2[:, :k2]]) if Q_cur.shape[1] > 0 else U2[:, :k2]
+
+    need_r = max(0, cap - Q_cur.shape[1])
+    if need_r > 0 and len(res_e) > 0:
+        step_z = max(1, len(res_e) // 2048)
+        res_sub_z = res_e[::step_z]
+        res_pz = res_sub_z - (res_sub_z @ Q_cur) @ Q_cur.T if Q_cur.shape[1] > 0 else res_sub_z
+        _, s3, vt3 = np.linalg.svd(res_pz, full_matrices=False)
+        k3 = min(need_r, int(np.sum(s3 > 1e-5 * max(float(s3[0]) if len(s3) else 0.0, 1e-12))))
+        if k3 > 0:
+            Ez = vt3[:k3].T
+            Ez = Ez - Q_cur @ (Q_cur.T @ Ez) if Q_cur.shape[1] > 0 else Ez
+            Qz, _ = np.linalg.qr(Ez, mode="reduced")
+            Q_cur = np.hstack([Q_cur, Qz[:, :k3]]) if Q_cur.shape[1] > 0 else Qz[:, :k3]
+
+    Q_cap = Q_cur[:, :cap]
+    Sigma_tot = (Zc.T @ Zc) / float(max(len(Zc), 1))
+    tr_t = max(float(np.trace(Sigma_tot)) / float(D), 1e-5)
+    C_cap = Q_cap.T @ (0.92 * Sigma_tot + (0.08 * tr_t + 1e-5) * np.eye(D, dtype=np.float64)) @ Q_cap
+    L_cap = cholesky(0.5 * (C_cap + C_cap.T), lower=True)
+    P_cap = solve(L_cap, Q_cap.T, lower=True).T
+    return {
+        "zwhite_use_cap": np.array([1], dtype=np.int32),
+        "zwhite_mu": mu_z.astype(np.float32),
+        "zwhite_P": P_cap.astype(np.float32),
+    }
+
+
+def apply_supervised_zwhite_svd_cap(cap_pack: Dict[str, np.ndarray], Z_raw: np.ndarray) -> np.ndarray:
+    if "zwhite_use_cap" not in cap_pack or int(cap_pack["zwhite_use_cap"][0]) == 0:
+        return np.asarray(Z_raw, dtype=np.float32)
+    Zc = np.asarray(Z_raw, dtype=np.float64) - cap_pack["zwhite_mu"].astype(np.float64)
+    return (Zc @ cap_pack["zwhite_P"].astype(np.float64)).astype(np.float32)
+
+
 def fit_openpool_multiview_head_on_disjoint_partition(
     views_hf: Sequence[np.ndarray],
     S_neural_hf: np.ndarray,
@@ -835,15 +987,20 @@ def fit_openpool_multiview_head_on_disjoint_partition(
     views_comp: Sequence[np.ndarray],
     S_neural_comp: np.ndarray,
     n_classes: int = 18,
+    max_zwhite_dim: int = 384,
+    view_names: Optional[Sequence[str]] = None,
+    extra_eval_layers: Sequence[int] = (),
 ) -> Dict[str, Any]:
     """
-    Fits PLDA, Cross-View PLDA, Rank-Capped QDA (`r<=17`), and 28-Pair Dual-Gram Fisher strictly on
-    the **untouched `head_fit` partition** (`0` SGD exposure, `0` `val` exposure, `0` `train.csv`!).
+    Fits PLDA, Cross-View PLDA, Rank-Capped QDA (`r<=17`), SVD-capped `Z_white` (`<= 384-D`),
+    and 28-Pair Dual-Gram Fisher strictly on the **untouched `head_fit` partition**
+    (`0` SGD exposure, `0` `val` exposure, `0` `train.csv`!).
     """
     _, p_inv, p_cnt = np.unique(np.asarray(p_hf, dtype=object), return_inverse=True, return_counts=True)
     n_views = len(views_hf)
     n_hf = len(y_hf)
     n_comp = len(S_neural_comp)
+    resolved_view_names = tuple(str(v) for v in view_names) if view_names is not None else tuple(f"view_{i}" for i in range(n_views))
 
     folds = make_prompt_disjoint_kfolds(p_inv, n_splits=min(5, max(2, len(p_cnt))))
     oof_views = np.zeros((n_views, n_hf, n_classes), dtype=np.float64)
@@ -876,9 +1033,12 @@ def fit_openpool_multiview_head_on_disjoint_partition(
             _, zw_t = predict_openpool_two_factor_view(pk_f, views_hf[vi][itr])
             lv_v, zw_v = predict_openpool_two_factor_view(pk_f, views_hf[vi][iva])
             oof_views[vi, iva] = lv_v.astype(np.float64)
-            zw_tr_l.append(zw_t.astype(np.float32))
-            zw_va_l.append(zw_v.astype(np.float32))
-        Z_tr_cat, Z_va_cat = np.hstack(zw_tr_l), np.hstack(zw_va_l)
+            zw_tr_l.append(zw_t)
+            zw_va_l.append(zw_v)
+        Z_tr_raw, Z_va_raw = np.hstack(zw_tr_l), np.hstack(zw_va_l)
+        cap_f = fit_supervised_zwhite_svd_cap(Z_tr_raw, y_hf[itr], p_inv_tr, max_dim=max_zwhite_dim, n_classes=n_classes)
+        Z_tr_cat = apply_supervised_zwhite_svd_cap(cap_f, Z_tr_raw)
+        Z_va_cat = apply_supervised_zwhite_svd_cap(cap_f, Z_va_raw)
         qda_f = fit_rank_capped_chernoff_qda(Z_tr_cat, y_hf[itr], r_dim=17, n_classes=n_classes)
         oof_qda[iva] = predict_rank_capped_chernoff_qda(qda_f, Z_va_cat).astype(np.float64)
         cv_f = fit_openpool_two_factor_mirror_plda_view(Z_tr_cat, y_hf[itr], p_inv_tr, n_classes=n_classes, d_white=48)
@@ -900,13 +1060,16 @@ def fit_openpool_multiview_head_on_disjoint_partition(
         comp_views_logits[vi] = lv_c.astype(np.float64)
         z_white_hf_parts.append(zw_p)
         z_white_comp_parts.append(zw_c)
-    Z_white_hf = np.hstack(z_white_hf_parts)
-    Z_white_comp = np.hstack(z_white_comp_parts)
+    Z_white_hf_raw = np.hstack(z_white_hf_parts)
+    Z_white_comp_raw = np.hstack(z_white_comp_parts)
+    zwhite_cap_full = fit_supervised_zwhite_svd_cap(Z_white_hf_raw, y_hf, p_inv, max_dim=max_zwhite_dim, n_classes=n_classes)
+    Z_white_hf = apply_supervised_zwhite_svd_cap(zwhite_cap_full, Z_white_hf_raw)
+    Z_white_comp = apply_supervised_zwhite_svd_cap(zwhite_cap_full, Z_white_comp_raw)
 
-    qda_full = fit_rank_capped_chernoff_qda(Z_white_hf.astype(np.float32), y_hf, r_dim=17, n_classes=n_classes)
-    S_qda_c = predict_rank_capped_chernoff_qda(qda_full, Z_white_comp.astype(np.float32)).astype(np.float64)
-    cv_full = fit_openpool_two_factor_mirror_plda_view(Z_white_hf.astype(np.float32), y_hf, p_inv, n_classes=n_classes, d_white=48)
-    S_cv_c_f32, _ = predict_openpool_two_factor_view(cv_full, Z_white_comp.astype(np.float32))
+    qda_full = fit_rank_capped_chernoff_qda(Z_white_hf, y_hf, r_dim=17, n_classes=n_classes)
+    S_qda_c = predict_rank_capped_chernoff_qda(qda_full, Z_white_comp).astype(np.float64)
+    cv_full = fit_openpool_two_factor_mirror_plda_view(Z_white_hf, y_hf, p_inv, n_classes=n_classes, d_white=48)
+    S_cv_c_f32, _ = predict_openpool_two_factor_view(cv_full, Z_white_comp)
     S_cv_c = S_cv_c_f32.astype(np.float64)
 
     stack_oof = [oof_neu, oof_cv, oof_qda] + [oof_views[vi] for vi in range(n_views)]
@@ -929,9 +1092,25 @@ def fit_openpool_multiview_head_on_disjoint_partition(
         options={"maxiter": 160},
     )
     w_hat = res.x.astype(np.float64)
-    w_plda = np.maximum(w_hat[3:], 1e-3)
-    oof_plda = sum(w_plda[vi] * norm_oof[3 + vi] for vi in range(n_views))
-    comp_plda = sum(w_plda[vi] * norm_comp[3 + vi] for vi in range(n_views))
+
+    # Codex Round-2 Part 2.1: Independently fit standalone PLDA-only weights so `oof_plda` / `comp_plda`
+    # reflect true multi-view PLDA geometry rather than residual weights after cross-view + QDA absorption!
+    def _plda_only_nll(w_p: np.ndarray) -> float:
+        comb_p = sum(w_p[vi] * norm_oof[3 + vi] for vi in range(n_views))
+        lp_p = log_softmax(comb_p, axis=-1)
+        return -float(np.mean(lp_p[np.arange(n_hf), y_hf])) + 1e-3 * float(np.sum((w_p - 0.35) ** 2))
+
+    res_plda = minimize(
+        _plda_only_nll,
+        np.full(n_views, 0.35, dtype=np.float64),
+        method="L-BFGS-B",
+        bounds=[(0.0, 8.0)] * n_views,
+        options={"maxiter": 80},
+    )
+    w_plda_standalone = np.maximum(res_plda.x.astype(np.float64), 1e-4)
+    oof_plda = sum(w_plda_standalone[vi] * norm_oof[3 + vi] for vi in range(n_views))
+    comp_plda = sum(w_plda_standalone[vi] * norm_comp[3 + vi] for vi in range(n_views))
+    oof_plda_eq = sum(norm_oof[3 + vi] for vi in range(n_views)) / float(max(n_views, 1))
     oof_fused = sum(w_hat[m] * norm_oof[m] for m in range(M_streams))
     comp_fused = sum(w_hat[m] * norm_comp[m] for m in range(M_streams))
     oof_fused -= np.mean(oof_fused, axis=-1, keepdims=True)
@@ -974,10 +1153,17 @@ def fit_openpool_multiview_head_on_disjoint_partition(
 
     offline_head_pack: Dict[str, np.ndarray] = {
         "n_views": np.array([n_views], dtype=np.int32),
+        "view_names": np.asarray(resolved_view_names, dtype="<U32"),
+        "extra_eval_layers": np.asarray(list(extra_eval_layers), dtype=np.int32),
+        "z_white_dim": np.array([Z_white_comp.shape[1]], dtype=np.int32),
+        "zwhite_use_cap": zwhite_cap_full["zwhite_use_cap"],
+        "zwhite_mu": zwhite_cap_full["zwhite_mu"],
+        "zwhite_P": zwhite_cap_full["zwhite_P"],
         "sc_full": np.array([sc_full], dtype=np.float64),
         "bi_full": bi_full.astype(np.float64),
         "rms_oof": rms_oof.astype(np.float64),
         "w_hat": w_hat.astype(np.float64),
+        "w_plda_standalone": w_plda_standalone.astype(np.float64),
         "pair28_use_fallback": pair28_use_fallback,
         "pair28_fallback_std": pair28_fallback_std,
         "cv_mu_0": cv_full["mu_0"],
@@ -1005,12 +1191,15 @@ def fit_openpool_multiview_head_on_disjoint_partition(
         "comp_logits_crossview": (S_cv_c - np.mean(S_cv_c, axis=-1, keepdims=True)).astype(np.float32),
         "comp_logits_chernoff_qda": (S_qda_c - np.mean(S_qda_c, axis=-1, keepdims=True)).astype(np.float32),
         "P_comp_28": P_comp_28,
-        "Z_white_comp": Z_white_comp,
+        "Z_white_comp": Z_white_comp.astype(np.float32),
         "offline_head_pack": offline_head_pack,
         "stream_weights": [round(float(x), 4) for x in w_hat],
         "head_fit_oof_fused_acc_pct": round(float(np.mean(oof_fused.argmax(axis=1) == y_hf)) * 100.0, 2),
         "head_fit_oof_neural_acc_pct": round(float(np.mean(oof_neu.argmax(axis=1) == y_hf)) * 100.0, 2),
         "head_fit_oof_plda_acc_pct": round(float(np.mean(oof_plda.argmax(axis=1) == y_hf)) * 100.0, 2),
+        "head_fit_oof_plda_equal_acc_pct": round(float(np.mean(oof_plda_eq.argmax(axis=1) == y_hf)) * 100.0, 2),
+        "head_fit_oof_crossview_acc_pct": round(float(np.mean(oof_cv.argmax(axis=1) == y_hf)) * 100.0, 2),
+        "head_fit_oof_qda_acc_pct": round(float(np.mean(oof_qda.argmax(axis=1) == y_hf)) * 100.0, 2),
     }
 
 
@@ -1021,6 +1210,8 @@ def predict_openpool_multiview_from_pack(
     P28_neu_eval: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     n_views = int(pack["n_views"][0])
+    if len(views_eval) != n_views:
+        raise RuntimeError(f"Expected {n_views} views for multiview head pack, got {len(views_eval)}!")
     S_raw = S_neu_eval.astype(np.float64) - np.mean(S_neu_eval.astype(np.float64), axis=-1, keepdims=True)
     S_neu_cal = float(pack["sc_full"][0]) * S_raw + pack["bi_full"].astype(np.float64)[None, :]
     view_logits, zw_parts = [], []
@@ -1029,11 +1220,12 @@ def predict_openpool_multiview_from_pack(
         lv, zw = predict_openpool_two_factor_view(vpk, views_eval[vi])
         view_logits.append(lv.astype(np.float64))
         zw_parts.append(zw)
-    Z_white = np.hstack(zw_parts)
+    Z_white_raw = np.hstack(zw_parts)
+    Z_white = apply_supervised_zwhite_svd_cap(pack, Z_white_raw)
     qda_pk = {k: pack[f"qda_{k}"] for k in ("mu_g", "P_r", "mu_r", "prec_r", "logdet_r")}
-    S_qda = predict_rank_capped_chernoff_qda(qda_pk, Z_white.astype(np.float32)).astype(np.float64)
+    S_qda = predict_rank_capped_chernoff_qda(qda_pk, Z_white).astype(np.float64)
     cv_pk = {k: pack[f"cv_{k}"] for k in ("mu_0", "W", "b", "P_white")}
-    S_cv_f32, _ = predict_openpool_two_factor_view(cv_pk, Z_white.astype(np.float32))
+    S_cv_f32, _ = predict_openpool_two_factor_view(cv_pk, Z_white)
     S_cv = S_cv_f32.astype(np.float64)
 
     stack_ev = [S_neu_cal, S_cv, S_qda] + view_logits
@@ -1069,7 +1261,7 @@ def predict_openpool_multiview_from_pack(
     return {
         "logits_ens": logits_fused.astype(np.float32),
         "P_pairs28_ens": P_28_ens,
-        "Z_white": Z_white.astype(np.float16),
+        "Z_white": Z_white.astype(np.float32),
     }
 
 
@@ -1239,6 +1431,77 @@ def compute_strict_reload_parity_metrics(
     }
 
 
+def verify_all_reader_b_plus_reload_parities(
+    S_pr: np.ndarray,
+    views_pr: Sequence[np.ndarray],
+    rep_pr: Dict[str, np.ndarray],
+    S_ref: np.ndarray,
+    views_ref: Sequence[np.ndarray],
+    rep_ref: Dict[str, np.ndarray],
+    view_names: Sequence[str],
+    max_diff_tol: float = 1.0e-4,
+    min_cos_tol: float = 0.999,
+) -> Dict[str, Any]:
+    """
+    `#456` Item 2: Enforces strict fresh-reload parity (`max_abs_diff < 1e-4` AND `min_row_cosine > 0.999`)
+    across ALL extracted analytical views (all 12 `Reader B+` views), raw neural logits `S_pr`,
+    multiview `logits_ens`, `P_pairs28_ens`, AND SVD-capped `Z_white`.
+    """
+    if len(views_pr) != len(views_ref) or len(views_pr) != len(view_names):
+        raise RuntimeError(
+            f"Reload view count mismatch: got {len(views_pr)} vs ref {len(views_ref)} (names={len(view_names)})"
+        )
+    raw_par = compute_strict_reload_parity_metrics(S_pr, S_ref, max_diff_tol=max_diff_tol, min_cos_tol=min_cos_tol)
+    ens_par = compute_strict_reload_parity_metrics(
+        rep_pr["logits_ens"], rep_ref["logits_ens"], max_diff_tol=max_diff_tol, min_cos_tol=min_cos_tol
+    )
+    p28_par = compute_strict_reload_parity_metrics(
+        rep_pr["P_pairs28_ens"], rep_ref["P_pairs28_ens"], max_diff_tol=max_diff_tol, min_cos_tol=min_cos_tol
+    )
+    zw_par = compute_strict_reload_parity_metrics(
+        rep_pr["Z_white"], rep_ref["Z_white"], max_diff_tol=max_diff_tol, min_cos_tol=min_cos_tol
+    )
+    per_view_par: Dict[str, Dict[str, Any]] = {}
+    views_max_diff = 0.0
+    views_min_cos = 1.0
+    all_views_ok = True
+    for v_nm, vp_a, vr_a in zip(view_names, views_pr, views_ref):
+        vp_m = compute_strict_reload_parity_metrics(
+            np.asarray(vp_a, dtype=np.float32),
+            np.asarray(vr_a, dtype=np.float32),
+            max_diff_tol=max_diff_tol,
+            min_cos_tol=min_cos_tol,
+        )
+        per_view_par[str(v_nm)] = vp_m
+        views_max_diff = max(views_max_diff, vp_m["max_abs_diff"])
+        views_min_cos = min(views_min_cos, vp_m["min_row_cosine"])
+        if not vp_m["passed"]:
+            all_views_ok = False
+
+    overall_max_diff = max(
+        raw_par["max_abs_diff"], ens_par["max_abs_diff"], p28_par["max_abs_diff"], zw_par["max_abs_diff"], views_max_diff
+    )
+    overall_min_cos = min(
+        raw_par["min_row_cosine"], ens_par["min_row_cosine"], p28_par["min_row_cosine"], zw_par["min_row_cosine"], views_min_cos
+    )
+    passed = bool(
+        raw_par["passed"] and ens_par["passed"] and p28_par["passed"] and zw_par["passed"] and all_views_ok
+    )
+    return {
+        "passed": passed,
+        "max_abs_diff": overall_max_diff,
+        "min_row_cosine": overall_min_cos,
+        "mean_row_cosine": ens_par["mean_row_cosine"],
+        "views_max_abs_diff": views_max_diff,
+        "views_min_row_cosine": views_min_cos,
+        "z_white_max_abs_diff": zw_par["max_abs_diff"],
+        "z_white_min_row_cosine": zw_par["min_row_cosine"],
+        "p28_max_abs_diff": p28_par["max_abs_diff"],
+        "p28_min_row_cosine": p28_par["min_row_cosine"],
+        "per_view": per_view_par,
+    }
+
+
 # =============================================================================
 # 4. PyTorch `Reader A` / `Reader B` (Selective Forward Hooks, `output_hidden_states=False`!)
 # =============================================================================
@@ -1269,12 +1532,15 @@ if HAS_TORCH:
 
     class CausalSelectiveHookReader(nn.Module):
         """
-        `#404` Item 4:
+        `#404` Item 4 + `#456` `Reader B+`:
           - `--pool-mode reader_a`: `z = LN(h_final_last) -> Linear(d_hidden, 18)` (reference baseline).
-          - `--pool-mode reader_b` (default): selective forward hooks on `[L_{2/3}, L_{5/6}]` +
+          - `--pool-mode reader_b` (`Reader B+`, default): selective forward hooks on `[L_{2/3}, L_{5/6}]` +
             `out.last_hidden_state` (`output_hidden_states=False`, saving `2.6–5.2 GiB` VRAM!),
             independently projected normalized `[v_last; v_mean; v_att] -> LN -> Linear` + learned
-            regularized cosine residual.
+            regularized cosine residual. During `extract_views_and_logits`, exports ALL 9 computed
+            `[v_last, v_mean, v_att]` vectors + `z_norm` (10 views) PLUS optional zero-extra-forward
+            detached eval-only streaming mean-pooled hooks on `(L_{1/6}, L_{5/12})` (`L6`, `L15` -> 12 views,
+            `0` extra trainable params, `0` training VRAM/FLOPs!).
         """
 
         def __init__(
@@ -1285,6 +1551,7 @@ if HAS_TORCH:
             n_classes: int = 18,
             d_proj: int = 512,
             d_emb: int = 768,
+            include_extra_eval_layers: bool = True,
         ) -> None:
             super().__init__()
             self.base = base_model
@@ -1293,10 +1560,21 @@ if HAS_TORCH:
             self.n_classes = int(n_classes)
             self.d_proj = int(d_proj)
             self.d_emb = int(d_emb)
+            self.include_extra_eval_layers = bool(include_extra_eval_layers) and (self.pool_mode == "reader_b")
             n_layers = int(getattr(base_model.config, "num_hidden_layers", 36))
             self.l1_idx, self.l2_idx, self.l3_idx = select_reader_b_layer_indices(n_layers)
+            self.extra_eval_layers: Tuple[int, ...] = (
+                select_reader_b_extra_eval_layer_indices(n_layers) if self.include_extra_eval_layers else ()
+            )
+            self.view_names: Tuple[str, ...] = build_reader_view_names(
+                self.pool_mode, (self.l1_idx, self.l2_idx, self.l3_idx), self.extra_eval_layers
+            )
 
             self._hook_cache: Dict[int, torch.Tensor] = {}
+            self._eval_stream_means: Dict[int, torch.Tensor] = {}
+            self._collect_extra_eval_views: bool = False
+            self._active_valid_mask: Optional[torch.Tensor] = None
+            self._active_valid_lens: Optional[torch.Tensor] = None
             self._hooks: List[Any] = []
             if self.pool_mode == "reader_b":
                 layers_mod = _find_transformer_layers(base_model)
@@ -1311,6 +1589,21 @@ if HAS_TORCH:
                         return _hk
 
                     self._hooks.append(layers_mod[blk_i].register_forward_hook(_mk_hook(l_1idx)))
+
+                for slot_i, e_1idx in enumerate(self.extra_eval_layers):
+                    blk_e = max(0, min(len(layers_mod) - 1, e_1idx - 1))
+
+                    def _mk_eval_stream_hook(slot_key: int) -> Callable[..., None]:
+                        def _ehk(_mod: Any, _inp: Any, out: Any) -> None:
+                            if not self._collect_extra_eval_views or self._active_valid_mask is None or self._active_valid_lens is None:
+                                return
+                            h_tok = (out[0] if isinstance(out, tuple) else out).detach()
+                            vf_e = self._active_valid_mask.to(device=h_tok.device).float().unsqueeze(-1)
+                            lns_e = self._active_valid_lens.to(device=h_tok.device)
+                            self._eval_stream_means[slot_key] = (h_tok.float() * vf_e).sum(dim=1) / lns_e
+                        return _ehk
+
+                    self._hooks.append(layers_mod[blk_e].register_forward_hook(_mk_eval_stream_hook(slot_i)))
 
             if self.pool_mode == "reader_a":
                 self.ln_a = nn.LayerNorm(self.d_hidden)
@@ -1339,16 +1632,32 @@ if HAS_TORCH:
                 prm.data = prm.data.to(device)
 
         def _extract_features(
-            self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor,
+            collect_views: bool = False,
         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Tuple[torch.Tensor, ...]]:
             self._hook_cache.clear()
+            self._eval_stream_means.clear()
+            valid_pre = attention_mask > 0
+            lens_pre = valid_pre.sum(dim=1).clamp_min(1)
+            if collect_views and len(self.extra_eval_layers) > 0:
+                self._active_valid_mask = valid_pre
+                self._active_valid_lens = lens_pre.float().unsqueeze(-1)
+                self._collect_extra_eval_views = True
+            else:
+                self._active_valid_mask = None
+                self._active_valid_lens = None
+                self._collect_extra_eval_views = False
+
+            extra_means_collected: List[torch.Tensor] = []
             try:
                 out = self.base(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=False, use_cache=False)
                 h_last = out.last_hidden_state
                 B, T, _ = h_last.shape
                 dev = h_last.device
-                valid = attention_mask > 0
-                lens = valid.sum(dim=1).clamp_min(1)
+                valid = valid_pre.to(dev)
+                lens = lens_pre.to(dev)
                 last_idx = (lens - 1).clamp(max=T - 1)
                 ar = torch.arange(B, device=dev)
 
@@ -1359,6 +1668,8 @@ if HAS_TORCH:
                     s_u = self.cls_lin(z_a)
                     s_p28 = self.pair_lin(z_a)
                     s_fam = self.fam_lin(z_a)
+                    if not collect_views:
+                        return s_u, s_p28, s_fam, z_norm, ()
                     v_mean = (h_last.float() * valid.float().unsqueeze(-1)).sum(dim=1) / lens.float().unsqueeze(-1)
                     return s_u, s_p28, s_fam, z_norm, (h_l, v_mean, z_norm)
 
@@ -1366,8 +1677,18 @@ if HAS_TORCH:
                     raise RuntimeError(f"`reader_b` selective hooks missed layers ({self.l1_idx}, {self.l2_idx}); got {list(self._hook_cache.keys())}")
                 h_l1 = self._hook_cache.pop(self.l1_idx)
                 h_l2 = self._hook_cache.pop(self.l2_idx)
+                if collect_views and len(self.extra_eval_layers) > 0:
+                    for slot_i, e_1idx in enumerate(self.extra_eval_layers):
+                        if slot_i not in self._eval_stream_means:
+                            raise RuntimeError(f"`reader_b+` streaming eval hook missed layer {e_1idx} (slot={slot_i})!")
+                        extra_means_collected.append(self._eval_stream_means.pop(slot_i))
             finally:
                 self._hook_cache.clear()
+                self._eval_stream_means.clear()
+                self._active_valid_mask = None
+                self._active_valid_lens = None
+                self._collect_extra_eval_views = False
+
             hs_3 = (h_l1, h_l2, h_last)
             pooled_all: List[torch.Tensor] = []
             views_out: List[torch.Tensor] = []
@@ -1380,7 +1701,8 @@ if HAS_TORCH:
                 att_w = torch.softmax(att_sc, dim=1).unsqueeze(-1)
                 v_att = (hp * att_w).sum(dim=1)
                 pooled_all.extend([v_last, v_mean, v_att])
-                views_out.append(v_att)
+                if collect_views:
+                    views_out.extend([v_last, v_mean, v_att])
             z = self.out_ln(self.out_proj(torch.cat(pooled_all, dim=-1)))
             z_norm = F.normalize(z, dim=-1)
             s_lin = self.cls_lin(z)
@@ -1389,18 +1711,20 @@ if HAS_TORCH:
             s_u = s_lin + self.cos_alpha.float().clamp(-0.5, 0.5) * s_cos
             s_p28 = self.pair_lin(z)
             s_fam = self.fam_lin(z)
-            views_out.append(z_norm)
+            if collect_views:
+                views_out.append(z_norm)
+                views_out.extend(extra_means_collected)
             return s_u, s_p28, s_fam, z_norm, tuple(views_out)
 
         def extract_views_and_logits(
             self, input_ids: torch.Tensor, attention_mask: torch.Tensor
         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Tuple[torch.Tensor, ...]]:
-            return self._extract_features(input_ids, attention_mask)
+            return self._extract_features(input_ids, attention_mask, collect_views=True)
 
         def forward(
             self, input_ids: torch.Tensor, attention_mask: torch.Tensor
         ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-            s_u, s_p28, s_fam, z_n, _ = self._extract_features(input_ids, attention_mask)
+            s_u, s_p28, s_fam, z_n, _ = self._extract_features(input_ids, attention_mask, collect_views=False)
             return s_u, s_p28, s_fam, z_n
 
 
@@ -2089,6 +2413,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-tr-l", type=int, default=0, help="Override max training sequence length (e.g. 320); 0 = hardware tier default.")
     ap.add_argument("--micro-bs", type=int, default=0, help="Override initial training micro-batch size; 0 = hardware tier default.")
     ap.add_argument("--eval-bs", type=int, default=0, help="Override evaluation extraction batch size (e.g. 12); 0 = hardware tier default.")
+    ap.add_argument("--max-zwhite-dim", type=int, default=384, help="SVD cap on concatenated Z_white (<= 384 so N_tr=1457 >> D never dilutes FWL).")
+    ap.add_argument("--no-extra-eval-layers", dest="extra_eval_layers", action="store_false", default=True, help="Disable optional L6/L15 detached eval-only streaming mean hooks in Reader B+.")
     ap.add_argument("--run-id", default="", help="Explicit run identifier pinned into checkpoints and reader_manifest.json.")
     ap.add_argument("--require-drive", action="store_true", default=False, help="Fail closed unless Google Drive (/content/drive/MyDrive) is mounted.")
     ap.add_argument("--offline-only", action="store_true", default=False, help="Forbid runtime pip installs and network dataset/model fetches.")
@@ -2231,7 +2557,13 @@ def main() -> None:
     )
     base_mod = get_peft_model(base_mod, lora_cfg)
     d_hid = int(base_mod.config.hidden_size)
-    model = CausalSelectiveHookReader(base_mod, d_hidden=d_hid, pool_mode=args.pool_mode, n_classes=18)
+    model = CausalSelectiveHookReader(
+        base_mod,
+        d_hidden=d_hid,
+        pool_mode=args.pool_mode,
+        n_classes=18,
+        include_extra_eval_layers=bool(args.extra_eval_layers),
+    )
     model.move_head_to(device)
 
     if vram_gb >= 65.0:
@@ -2353,9 +2685,17 @@ def main() -> None:
     S_comp, P28_comp, views_comp, tok_len_comp = extract_causal_corpus_gpu(model, tok, comp_texts_2699, device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
     comp_ex_sec = time.time() - t_c
 
+    live_view_names = tuple(model.view_names)
+    live_extra_eval_layers = tuple(model.extra_eval_layers)
     fit_res = fit_openpool_multiview_head_on_disjoint_partition(
         [v.astype(np.float32) for v in views_hf], S_hf, pool_pack["head_fit_y"], pool_pack["head_fit_p"],
         [v.astype(np.float32) for v in views_comp], S_comp, n_classes=18,
+        max_zwhite_dim=int(args.max_zwhite_dim),
+        view_names=live_view_names,
+        extra_eval_layers=live_extra_eval_layers,
+    )
+    assert fit_res["Z_white_comp"].shape[1] <= int(args.max_zwhite_dim), (
+        f"Z_white dimension {fit_res['Z_white_comp'].shape[1]} exceeded max_zwhite_dim={args.max_zwhite_dim}!"
     )
     rms_p28_neu = max(float(np.sqrt(np.mean(P28_hf.astype(np.float64) ** 2))), 1e-4)
     # `P0-R2`: Zero neural `P28` weight when `loss_mode == "ce"`!
@@ -2378,6 +2718,11 @@ def main() -> None:
         "loss_mode": args.loss_mode,
         "neural_p28_weight": float(w_p28_neu),
         "layers": [model.l1_idx, model.l2_idx, model.l3_idx],
+        "extra_eval_layers": list(live_extra_eval_layers),
+        "view_names": list(live_view_names),
+        "n_views": len(live_view_names),
+        "z_white_dim": int(fit_res["Z_white_comp"].shape[1]),
+        "max_zwhite_dim": int(args.max_zwhite_dim),
         "max_train_len": int(max_tr_l),
         "max_eval_len": 384,
         "lora_r": int(spec["lora_r"]),
@@ -2389,15 +2734,19 @@ def main() -> None:
         "partition_fingerprint": data_manifest["partition_fingerprint"],
         "training_config_hash": training_config_hash,
     }
-    with open(os.path.join(adapter_dir, "reader_manifest.json"), "w", encoding="utf-8") as fm:
+    manifest_json_path = os.path.join(adapter_dir, "reader_manifest.json")
+    with open(manifest_json_path, "w", encoding="utf-8") as fm:
         json.dump(manifest, fm, indent=2)
 
-    # Disk-reload `< 1e-4` parity check on `openpool_multiview_head.npz`!
+    # Disk-reload `< 1e-4` parity check on `openpool_multiview_head.npz` (`allow_pickle=False`)!
     with np.load(head_npz_path, allow_pickle=False) as dz:
         disk_pack = {k: np.asarray(dz[k]) for k in dz.files}
+    assert tuple(str(x) for x in disk_pack["view_names"].tolist()) == live_view_names
+    assert tuple(int(x) for x in disk_pack["extra_eval_layers"].tolist()) == live_extra_eval_layers
     rep_comp = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in views_comp], S_comp, P28_comp)
     assert float(np.max(np.abs(rep_comp["logits_ens"] - fit_res["comp_logits_fused"]))) < 1e-4
     assert float(np.max(np.abs(rep_comp["P_pairs28_ens"] - P28_ens.astype(np.float32)))) < 1e-4
+    assert float(np.max(np.abs(rep_comp["Z_white"] - fit_res["Z_white_comp"]))) < 1e-4
 
     # Score untouched `val` through disk-reloaded multiview pack
     val_rep = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in views_val], S_val, P28_val)
@@ -2405,6 +2754,7 @@ def main() -> None:
 
     out_npz = os.path.join(args.out_dir, f"{run_stem}_2699.npz")
     logits_ens = fit_res["comp_logits_fused"]
+    z_norm_idx = live_view_names.index("z_norm")
     np.savez_compressed(
         out_npz,
         logits_2699_ens=logits_ens.astype(np.float32),
@@ -2415,12 +2765,12 @@ def main() -> None:
         logits_2699_chernoff_qda=fit_res["comp_logits_chernoff_qda"].astype(np.float32),
         P_pairs28_2699_ens=P28_ens.astype(np.float32),
         Z_white_2699=fit_res["Z_white_comp"].astype(np.float16),
-        z_norm_2699=views_comp[-1].astype(np.float16),
+        z_norm_2699=views_comp[z_norm_idx].astype(np.float16),
         pairs_28=np.asarray(INTRA_28_PAIRS, dtype=np.int64),
         tok_len_2699=tok_len_comp.astype(np.int32),
     )
 
-    # Exact-batching reference extraction before freeing live model, then strict fresh-model reload parity (`P0-R3/R4/R7`)!
+    # Exact-batching reference extraction before freeing live model, then strict fresh-model reload parity (`P0-R3/R4/R7` + `#456`)!
     long_rows = np.where(tok_len_comp > 408)[0][:6].tolist()
     short_rows = np.where(tok_len_comp <= 408)[0][:10].tolist()
     probe_idx = (long_rows + short_rows)[:16]
@@ -2431,8 +2781,6 @@ def main() -> None:
     rep_ref16 = predict_openpool_multiview_from_pack(
         disk_pack, [v.astype(np.float32) for v in v_ref16], S_ref16, P28_ref16
     )
-    ref16_logits = rep_ref16["logits_ens"]
-    ref16_p28 = rep_ref16["P_pairs28_ens"]
 
     # `P0-R4` (`#424` Precision 1b): Clear `st.model` & `del st` BEFORE freeing `model, base_mod`!
     clear_train_state_model_refs_(st)
@@ -2441,6 +2789,8 @@ def main() -> None:
     if use_cuda:
         torch.cuda.empty_cache()
 
+    with open(manifest_json_path, "r", encoding="utf-8") as fm_rel:
+        rel_manifest = json.load(fm_rel)
     rel_tok = AutoTokenizer.from_pretrained(adapter_dir, local_files_only=True, trust_remote_code=False)
     if rel_tok.pad_token is None:
         rel_tok.pad_token = rel_tok.eos_token
@@ -2453,7 +2803,14 @@ def main() -> None:
         trust_remote_code=False,
     )
     rel_peft = PeftModel.from_pretrained(rel_base, adapter_dir, is_trainable=False)
-    rel_mod = CausalSelectiveHookReader(rel_peft, d_hidden=d_hid, pool_mode=args.pool_mode, n_classes=18)
+    rel_mod = CausalSelectiveHookReader(
+        rel_peft,
+        d_hidden=d_hid,
+        pool_mode=str(rel_manifest["pool_mode"]),
+        n_classes=18,
+        include_extra_eval_layers=bool(len(rel_manifest.get("extra_eval_layers", [])) > 0),
+    )
+    assert tuple(rel_mod.view_names) == live_view_names
     loaded_head_sd = torch.load(head_pt_path, map_location="cpu", weights_only=True)
     key_ver_stats = verify_and_load_head_and_adapter_keys(rel_mod, loaded_head_sd, expected_lora_keys=saved_lora_keys)
     rel_mod.move_head_to(device)
@@ -2461,12 +2818,20 @@ def main() -> None:
 
     S_pr, P28_pr, v_pr, _ = extract_causal_corpus_gpu(rel_mod, rel_tok, probe_texts, device, amp_dtype, use_cuda, batch_size=eval_bs, max_len=384)
     rep_pr = predict_openpool_multiview_from_pack(disk_pack, [v.astype(np.float32) for v in v_pr], S_pr, P28_pr)
-    raw_parity = compute_strict_reload_parity_metrics(S_pr, S_ref16, max_diff_tol=1.0e-4, min_cos_tol=0.999)
-    parity = compute_strict_reload_parity_metrics(rep_pr["logits_ens"], ref16_logits, max_diff_tol=1.0e-4, min_cos_tol=0.999)
-    p28_reload_max_diff = float(np.max(np.abs(rep_pr["P_pairs28_ens"] - ref16_p28)))
-    reload_max_diff = max(parity["max_abs_diff"], raw_parity["max_abs_diff"], p28_reload_max_diff)
-    reload_min_cos = min(parity["min_row_cosine"], raw_parity["min_row_cosine"])
-    reload_mean_cos = parity["mean_row_cosine"]
+    full_parity = verify_all_reader_b_plus_reload_parities(
+        S_pr=S_pr,
+        views_pr=v_pr,
+        rep_pr=rep_pr,
+        S_ref=S_ref16,
+        views_ref=v_ref16,
+        rep_ref=rep_ref16,
+        view_names=live_view_names,
+        max_diff_tol=1.0e-4,
+        min_cos_tol=0.999,
+    )
+    reload_max_diff = full_parity["max_abs_diff"]
+    reload_min_cos = full_parity["min_row_cosine"]
+    reload_mean_cos = full_parity["mean_row_cosine"]
 
     del rel_mod, rel_peft, rel_base, rel_tok
     gc.collect()
@@ -2519,6 +2884,10 @@ def main() -> None:
         "pool_mode": args.pool_mode,
         "loss_mode": args.loss_mode,
         "neural_p28_weight": float(w_p28_neu),
+        "n_views": len(live_view_names),
+        "view_names": list(live_view_names),
+        "extra_eval_layers": list(live_extra_eval_layers),
+        "z_white_dim": int(fit_res["Z_white_comp"].shape[1]),
         "pilot_rows": int(args.pilot_rows),
         "offline_only": bool(args.offline_only),
         "gpu": torch.cuda.get_device_name(0) if use_cuda else "cpu",
@@ -2528,6 +2897,12 @@ def main() -> None:
         "reload_raw_text_max_diff": round(reload_max_diff, 8),
         "reload_raw_text_min_cos_sim": round(reload_min_cos, 8),
         "reload_raw_text_cos_sim": round(reload_mean_cos, 8),
+        "reload_views_max_diff": round(full_parity["views_max_abs_diff"], 8),
+        "reload_views_min_cos_sim": round(full_parity["views_min_row_cosine"], 8),
+        "reload_z_white_max_diff": round(full_parity["z_white_max_abs_diff"], 8),
+        "reload_z_white_min_cos_sim": round(full_parity["z_white_min_row_cosine"], 8),
+        "reload_p28_max_diff": round(full_parity["p28_max_abs_diff"], 8),
+        "reload_p28_min_cos_sim": round(full_parity["p28_min_row_cosine"], 8),
         "dataset_fingerprint": data_manifest["dataset_fingerprint"],
         "partition_fingerprint": data_manifest["partition_fingerprint"],
         "training_config_hash": training_config_hash,
@@ -2550,6 +2925,12 @@ def main() -> None:
         "val_top10_confusions": val_top10_conf,
         "head_fit_tok_len_percentiles": {f"p{p}": int(np.percentile(lens_hf, p)) for p in (25, 50, 75, 90, 95)},
         "head_fit_oof_fused_acc_pct": fit_res["head_fit_oof_fused_acc_pct"],
+        "head_fit_oof_neural_acc_pct": fit_res["head_fit_oof_neural_acc_pct"],
+        "head_fit_oof_standalone_plda_acc_pct": fit_res["head_fit_oof_plda_acc_pct"],
+        "head_fit_oof_equal_plda_acc_pct": fit_res["head_fit_oof_plda_equal_acc_pct"],
+        "head_fit_oof_crossview_acc_pct": fit_res["head_fit_oof_crossview_acc_pct"],
+        "head_fit_oof_qda_acc_pct": fit_res["head_fit_oof_qda_acc_pct"],
+        "stream_weights": fit_res["stream_weights"],
         "comp_2699_extract_sec": round(comp_ex_sec, 2),
         "readonly_dev_diagnostics": {
             "tr55_openpool_only_ba_pct": round(float(balanced_accuracy_score(y_tr, logits_ens[tr_idx].argmax(axis=1))) * 100.0, 2),
@@ -2565,8 +2946,8 @@ def main() -> None:
         f"(reload_max_diff={reload_max_diff:.6f}, min_cos={reload_min_cos:.6f})!",
         flush=True,
     )
-    assert parity["passed"] and raw_parity["passed"] and p28_reload_max_diff < 1.0e-4, (
-        f"Strict fresh-model reload parity failed (`P0-R3`): "
+    assert full_parity["passed"], (
+        f"Strict fresh-model reload parity failed (`P0-R3` / `#456` 12-view `Reader B+`): "
         f"max_abs_diff={reload_max_diff} (req < 1e-4), min_row_cosine={reload_min_cos} (req > 0.999)"
     )
 
