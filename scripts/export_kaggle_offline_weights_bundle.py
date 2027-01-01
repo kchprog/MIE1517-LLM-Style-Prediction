@@ -1,6 +1,6 @@
 """
-Stage K — 100%-`train.csv` (`150`-Prompt, `2,699`-Row) + `255k/270k` Open-Pool Pre-Fitted
-Kaggle Offline Code-Competition Weights Bundler (`scripts/export_kaggle_offline_weights_bundle.py`).
+Stage K / Stage M — Development-only offline weights bundler.
+All supervised competition fits use the canonical 119 development prompts.
 
 DEPLOYMENT-ONLY BUNDLER (`0` import in any rotated-CV script!):
 Eliminates the 12-hour `270,528`-passage Open-Pool re-extraction bottleneck during Kaggle offline scoring
@@ -40,9 +40,10 @@ Complete End-to-End Live Projection Contract (`#137` BUG `#K3` Verified):
        - Auto-gated behind `device_count() >= 2` or remaining wall-clock budget (`mu_xp`, `sd_xp`, `W_xp_lin`,
          `b_xp_lin`, `W_xp_can`, `c_mu_xp`, `prec_xp`, `logdet_xp`, `W_xp_cg`, `Lv_xp_cg`, `Rv_xp_cg`, `ma_xp_cg`).
 
-Memory Guarantee:
-  Streams one `.npz` archive at a time without importing `torch` or `sklearn`, keeping `X_char` in `float16`
-  with row-space Dual-Gram debiasing so Windows `PeakWorkingSetSize < 150.0 MB` (`~110 MB`).
+Memory:
+  The legacy path streams numeric archives without importing torch or sklearn.
+  Optional Stage-M fitting imports the repository's EB implementation lazily and
+  requires additional working memory for fold-local SVD and covariance fits.
 """
 from __future__ import annotations
 
@@ -786,15 +787,23 @@ def fit_live_z29_clade_helmert(
     return out
 
 
-def read_train_csv_lean(csv_path: str) -> Tuple[List[str], List[str], List[str]]:
+def read_train_csv_lean(
+    csv_path: str,
+    selected_idx: np.ndarray,
+) -> Tuple[List[str], List[str], List[str]]:
     import csv
 
     texts, models, prompts = [], [], []
     with open(csv_path, "r", encoding="utf-8") as f:
         rdr = csv.DictReader(f)
-        for row in rdr:
+        selected = set(map(int, selected_idx))
+        n_rows = 0
+        for i, row in enumerate(rdr):
+            n_rows += 1
+            if i not in selected:
+                continue
             texts.append(str(row["text"]))
-            models.append(str(row["model"]))
+            models.append(str(row["model"]))  # Only selected development rows.
             prompts.append(str(row["prompt_id"]))
     return texts, models, prompts
 
@@ -802,6 +811,439 @@ def read_train_csv_lean(csv_path: str) -> Tuple[List[str], List[str], List[str]]
 # =============================================================================
 # 4. Main Offline Weights Bundle Builder (`150` Prompts, `2,699` Passages)
 # =============================================================================
+
+def _legacy_array(archive: Any, key: str, fallback: np.ndarray) -> np.ndarray:
+    """Read numeric or fixed-width string arrays without deserializing objects."""
+    import warnings
+
+    try:
+        return archive[key]
+    except ValueError as exc:
+        if "Object arrays cannot be loaded" not in str(exc):
+            raise
+        warnings.warn(
+            f"Skipping pickle-only legacy array {key!r}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return fallback
+
+
+def _stage_m_bundle(
+    res_dir: str,
+    dev_idx: np.ndarray,
+    tr_local: np.ndarray,
+    va_local: np.ndarray,
+    y_dev: np.ndarray,
+    p_dev: np.ndarray,
+    structural: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Fit Stage-M modalities on tr55 and calibrate Exact B3 on va25."""
+    from pathlib import Path
+    import sys
+
+    results = Path(res_dir).resolve()
+    stem = "stage_m_qwen3_8b_qlora"
+    q_path = results / f"{stem}_2699.npz"
+    adapter = results / f"{stem}_adapter"
+    deploy_root = results.parent / "stage_m_deployable"
+    reader_tags = ("modernbert_base", "roberta_base")
+    readers = {
+        tag: deploy_root / f"deployable_{tag}"
+        for tag in reader_tags
+        if (deploy_root / f"deployable_{tag}").is_dir()
+    }
+
+    def directory_bytes(path: Path) -> int:
+        return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+    mounts: Dict[str, Any] = {}
+    for tag, path in readers.items():
+        required = (
+            "reader_manifest.json",
+            "role_head.pt",
+            "openpool_multiview_head.npz",
+            "hf_model/config.json",
+        )
+        if not all((path / name).is_file() for name in required):
+            continue
+        if not any((path / "hf_model").glob("*.safetensors")):
+            continue
+        reader_meta = json.loads((path / "reader_manifest.json").read_text(encoding="utf-8"))
+        if reader_meta.get("tag", tag) != tag:
+            raise ValueError(f"Reader tag mismatch in {path}")
+        mounts[tag] = {
+            "directory": path.name,
+            "bytes": directory_bytes(path),
+            "tag": tag,
+            "z_white_dim": int(reader_meta.get("z_white_dim", 0)),
+            "partition_fingerprint": reader_meta.get("partition_fingerprint"),
+        }
+
+    meta: Dict[str, Any] = {
+        "enabled": False,
+        "full_phase2_present": q_path.is_file(),
+        "adapter_present": adapter.is_dir(),
+        "available_readers": mounts,
+        "mounted_components": {},
+        "mounted_component_bytes": 0,
+        "fit_rows": int(len(tr_local)),
+        "calibration_rows": int(len(va_local)),
+        "holdout_labels_accessed": False,
+    }
+
+    # Exact filename matching deliberately excludes all pilot packs.
+    if not q_path.is_file():
+        meta["disabled_reason"] = "Full Phase 2 feature pack absent"
+        return {}, meta
+
+    if not adapter.is_dir():
+        meta["disabled_reason"] = "Full Phase 2 adapter absent"
+        return {}, meta
+
+    required_adapter = (
+        "adapter_config.json",
+        "reader_manifest.json",
+        "role_head.pt",
+        "openpool_multiview_head.npz",
+    )
+    if not all((adapter / name).is_file() for name in required_adapter):
+        raise ValueError(f"Incomplete Stage-M adapter directory: {adapter}")
+    if not any((adapter / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")):
+        raise ValueError(f"Missing adapter weights in {adapter}")
+
+    adapter_meta = json.loads((adapter / "reader_manifest.json").read_text(encoding="utf-8"))
+    if adapter_meta.get("schema_version") != "stage_m_v1":
+        raise ValueError(f"Unsupported Stage-M adapter schema in {adapter}")
+    if int(adapter_meta.get("manifest_revision", 0)) != 2:
+        raise ValueError(f"Unsupported Stage-M adapter revision in {adapter}")
+
+    src = os.path.join(REPO_ROOT, "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+
+    from ntl_ext.stage_m_set_transformer_and_domain_adapt import (
+        AffineLogitLOOEMDebiaser,
+        ExactTwoFactorLOOEMModel,
+        batched_exact_b3_forward_and_multi_psi_marginals,
+        degree_bin_key,
+        fit_degree_binned_eb_stacker,
+        select_fold_local_zwhite_rank_cap,
+    )
+
+    C = len(SORTED_18_MODELS)
+    bins = ("m1", "m2_6", "m7_12", "m13_17", "m18")
+    y_tr, y_va = y_dev[tr_local], y_dev[va_local]
+    p_tr, p_va = p_dev[tr_local], p_dev[va_local]
+    arrays: Dict[str, np.ndarray] = {
+        "stage_m_schema_version": np.asarray("stage_m_v1", dtype="<U16"),
+        "stage_m_manifest_revision": np.asarray(2, dtype=np.int32),
+        "stage_m_degree_bins": np.asarray(
+            [[1, 1], [2, 6], [7, 12], [13, 17], [18, 18]], dtype=np.int16
+        ),
+        "stage_m_degree_bin_names": np.asarray(bins, dtype="<U12"),
+    }
+
+    def read_features(pack: Any, key: str) -> np.ndarray:
+        x = np.asarray(pack[key])
+        if x.ndim != 2 or x.shape[0] != 2699 or x.shape[1] < 1:
+            raise ValueError(f"Invalid Stage-M feature shape for {key}: {x.shape}")
+        x = np.asarray(x[dev_idx], dtype=np.float32)
+        if not np.isfinite(x).all():
+            raise ValueError(f"Non-finite Stage-M development features in {key}")
+        return x
+
+    with np.load(q_path, allow_pickle=False) as q:
+        q_logits = read_features(q, "logits_2699_ens")
+        q_white = read_features(q, "Z_white_2699")
+        if q_logits.shape[1] != C:
+            raise ValueError("Stage-M Qwen logits must have 18 columns")
+        if "pairs_28" in q.files and not np.array_equal(q["pairs_28"], INTRA_28_PAIRS):
+            raise ValueError("Stage-M Qwen canonical pair order mismatch")
+
+    if int(adapter_meta.get("z_white_dim", q_white.shape[1])) != q_white.shape[1]:
+        raise ValueError("Stage-M Qwen feature and adapter dimensions disagree")
+
+    features = {
+        "struct152": np.asarray(structural, dtype=np.float32),
+        "qwen3_8b": q_white,
+    }
+    priors = {"struct152": 0.06, "qwen3_8b": 0.26}
+    sources = {
+        "struct152": "X_dense_152",
+        "qwen3_8b": "Z_white_2699",
+    }
+    mounted = {
+        "qwen3_8b_adapter": {
+            "directory": adapter.name,
+            "bytes": directory_bytes(adapter),
+            "repo": adapter_meta.get("repo"),
+            "base_revision": adapter_meta.get("base_revision"),
+        }
+    }
+
+    bert_candidates = (
+        results / "stage_m_bidirectional_ce_v1_2699.npz",
+        results / "stage_m_bidirectional_large_2699.npz",
+    )
+    for bert_path in bert_candidates:
+        if not bert_path.is_file():
+            continue
+        with np.load(bert_path, allow_pickle=False) as pack:
+            for tag in reader_tags:
+                key = f"Z_white_2699_{tag}"
+                if tag not in mounts or tag in features or key not in pack.files:
+                    continue
+                x = read_features(pack, key)
+                expected = mounts[tag]["z_white_dim"]
+                if expected and x.shape[1] != expected:
+                    raise ValueError(f"Stage-M reader dimension mismatch for {tag}")
+                features[tag] = x
+                priors[tag] = 0.22
+                sources[tag] = key
+                mounted[tag] = mounts[tag]
+
+    def groups_for(pids: np.ndarray) -> List[List[int]]:
+        by_prompt: Dict[str, List[int]] = defaultdict(list)
+        for i, pid in enumerate(pids):
+            by_prompt[str(pid)].append(i)
+        return list(by_prompt.values())
+
+    tr_groups = groups_for(p_tr)
+    va_groups = groups_for(p_va)
+    if set(p_tr.tolist()) & set(p_va.tolist()):
+        raise ValueError("Stage-M training and calibration prompts overlap")
+
+    class ExportableEB(ExactTwoFactorLOOEMModel):
+        """Capture the actual five OOF projection fits and final training fit."""
+
+        def _fit_core_arrays(self, X_raw, y_int, pids):
+            pack = super()._fit_core_arrays(X_raw, y_int, pids)
+            projection = pack["P_pca"]
+            if projection is not None and projection.shape[1] > 384:
+                raise ValueError("Stage-M SVD cap exceeds 384 dimensions")
+            if len(y_int) < len(y_tr):
+                fold = self.export_fold
+                self.export_fold += 1
+                prefix = f"stage_m_{self.export_tag}_fold{fold}_"
+                held_out = ~np.isin(p_tr, np.unique(np.asarray(pids)))
+                arrays[prefix + "validation_idx"] = dev_idx[tr_local[held_out]].astype(np.int32)
+                arrays[prefix + "mu_0"] = np.asarray(pack["mu_0"], dtype=np.float32)
+                arrays[prefix + "sd_0"] = np.asarray(pack["sd_0"], dtype=np.float32)
+                arrays[prefix + "P_pca"] = (
+                    np.asarray(projection, dtype=np.float32)
+                    if projection is not None
+                    else np.eye(X_raw.shape[1], dtype=np.float32)
+                )
+            return pack
+
+    models: Dict[str, Any] = {}
+    order = list(features)
+    caps: Dict[str, int] = {}
+    for tag, x in features.items():
+        x_tr = x[tr_local]
+        cap = None
+        if tag != "struct152":
+            cap = select_fold_local_zwhite_rank_cap(
+                x_tr, y_tr, p_tr, n_classes=C,
+                cand_dims=(96, 192, 384), hard_max_dim=384,
+            )
+            cap = min(384, x.shape[1], int(cap or x.shape[1]))
+        model = ExportableEB(
+            n_classes=C, beta_attn=0.0, qda_weight=0.18, max_pca_dim=cap,
+        )
+        model.export_tag = tag
+        model.export_fold = 0
+        model.fit_with_oof(x_tr, y_tr, p_tr, n_oof_splits=5)
+        if model.export_fold != 5:
+            raise RuntimeError(f"Expected five fold-local Stage-M fits for {tag}")
+        models[tag] = model
+        prefix = f"stage_m_{tag}_"
+        pk = model._pack_full_
+        caps[tag] = int(pk["D_eff"])
+        for key, value in pk.items():
+            if value is None:
+                if key == "P_pca":
+                    arrays[prefix + key] = np.eye(x.shape[1], dtype=np.float32)
+                continue
+            arr = np.asarray(value)
+            if arr.dtype.kind not in "biuf":
+                raise TypeError(f"Non-numeric EB parameter {tag}/{key}")
+            arrays[prefix + key] = arr
+        arrays[prefix + "clip_z"] = np.asarray(model.clip_z, dtype=np.float64)
+        arrays[prefix + "qda_weight"] = np.asarray(model.qda_weight, dtype=np.float64)
+        arrays[prefix + "b3_temperature"] = np.asarray(
+            [model.b3_degree_temperature(m) for m in range(1, C + 1)],
+            dtype=np.float64,
+        )
+        arrays[prefix + "b3_pqda_temperature"] = np.asarray(
+            [model.b3_degree_temperature(m, use_qda_partial=True) for m in range(1, C + 1)],
+            dtype=np.float64,
+        )
+        del x_tr
+        gc.collect()
+
+    arrays["stage_m_eb_order"] = np.asarray(order, dtype="<U48")
+    arrays["stage_m_eb_rank_caps"] = np.asarray([caps[t] for t in order], dtype=np.int32)
+    prior_vector = [priors[t] for t in order]
+    stacks: Dict[str, Any] = {}
+    for name, attr in (
+        ("eb", "oof_bins_"),
+        ("b3", "oof_b3_bins_"),
+        ("b3_pqda", "oof_b3_pqda_bins_"),
+    ):
+        stack = fit_degree_binned_eb_stacker(
+            models, order, y_tr, prior_weights=prior_vector, oof_attr=attr,
+        )
+        stacks[name] = stack["weights"]
+        arrays[f"stage_m_{name}_weights"] = np.stack(
+            [stack["weights"][key][0] for key in bins]
+        ).astype(np.float64)
+        arrays[f"stage_m_{name}_beta"] = np.asarray(
+            [stack["weights"][key][1] for key in bins], dtype=np.float64
+        )
+
+    affine = AffineLogitLOOEMDebiaser(n_classes=C)
+    affine.fit(q_logits[tr_local], y_tr, p_tr, tr_groups, ref_rms=3.455434)
+    for key in ("scale_norm_", "Delta_", "Delta_sq_", "sigma2_", "eta_b_", "b_intercept_"):
+        arrays["stage_m_affine_" + key.rstrip("_")] = np.asarray(
+            getattr(affine, key), dtype=np.float64
+        )
+
+    # Use a deterministic, label-independent collection of uneven validation groups.
+    rng = np.random.default_rng(42)
+    partial_groups: List[List[int]] = []
+    for j, group in enumerate(va_groups):
+        shuffled = rng.permutation(group).tolist()
+        first = min(2 + j % 16, len(shuffled) - 1)
+        partial_groups.append(shuffled[:first])
+        partial_groups.append(shuffled[first:])
+    partial_groups = [g for g in partial_groups if g]
+    single_groups = [[i] for i in range(len(y_va))]
+    tau = 0.55
+
+    def predict_eb(groups, pqda):
+        weights = stacks["b3_pqda" if pqda else "b3"]
+        unary = np.zeros((len(y_va), C), dtype=np.float64)
+        grams: Dict[int, np.ndarray] = {}
+        rows_by_bin: Dict[str, List[int]] = defaultdict(list)
+        for group in groups:
+            rows_by_bin[degree_bin_key(len(group), C)].extend(group)
+        for k, tag in enumerate(order):
+            u, g = models[tag].compute_exact_b3_unary_and_gram(
+                features[tag][va_local], groups, use_temp=True,
+                use_qda_m18=True, use_qda_partial=pqda,
+            )
+            for key, rows in rows_by_bin.items():
+                w, beta = weights[key]
+                unary[rows] += float(beta * w[k]) * u[rows]
+            for degree, gram in g.items():
+                w, beta = weights[degree_bin_key(degree, C)]
+                if degree not in grams:
+                    grams[degree] = np.zeros((C, C), dtype=np.float64)
+                grams[degree] += float(beta * w[k]) * gram
+        return unary, grams
+
+    def fit_gamma(base, eb, rows):
+        rows = np.asarray(rows, dtype=np.int64)
+        if not len(rows):
+            raise ValueError("Empty Stage-M calibration group")
+        target = y_va[rows]
+
+        def objective(gamma):
+            logits = (1.0 - gamma) * base[rows] + gamma * eb[rows]
+            nll = -np.mean(log_softmax(logits, axis=1)[np.arange(len(rows)), target])
+            return float(nll + 0.020 * (gamma - 0.35) ** 2)
+
+        opt = minimize_scalar(objective, bounds=(0.0, 1.0), method="bounded")
+        if not opt.success:
+            raise RuntimeError("Stage-M gamma calibration failed")
+        return float(opt.x)
+
+    raw_va = q_logits[va_local].astype(np.float64)
+    raw_va -= raw_va.mean(axis=1, keepdims=True)
+    singleton_base = raw_va * float(affine.scale_norm_)
+    singleton_eb, _ = predict_eb(single_groups, False)
+    gamma_single = fit_gamma(singleton_base, singleton_eb, np.arange(len(y_va)))
+    full_base, _ = affine.compute_exact_b3_unary_and_gram(raw_va, va_groups)
+    full_eb, _ = predict_eb(va_groups, False)
+    full_rows = [i for g in va_groups if len(g) == C for i in g]
+    gamma_full = fit_gamma(full_base / tau, full_eb, full_rows)
+
+    part_base, part_grams = affine.compute_exact_b3_unary_and_gram(raw_va, partial_groups)
+    part_rows = [i for g in partial_groups if 2 <= len(g) < C for i in g]
+    psi_grid = (0.0, 0.35, 0.65, 1.0)
+    best = None
+    for pqda in (False, True):
+        eb_u, eb_g = predict_eb(partial_groups, pqda)
+        gamma_part = fit_gamma(part_base / tau, eb_u, part_rows)
+        fused = (1.0 - gamma_part) * part_base + gamma_part * tau * eb_u
+        fused_grams = {
+            m: (1.0 - gamma_part) * part_grams.get(m, np.zeros((C, C)))
+            + gamma_part * tau * eb_g.get(m, np.zeros((C, C)))
+            for m in set(part_grams) | set(eb_g)
+        }
+        for group in partial_groups:
+            if len(group) == 1:
+                i = group[0]
+                fused[i] = (
+                    (1.0 - gamma_single) * singleton_base[i]
+                    + gamma_single * singleton_eb[i]
+                )
+        marginals = batched_exact_b3_forward_and_multi_psi_marginals(
+            fused, partial_groups, fused_grams, psi_grid,
+            tau=tau, scale_singletons_by_tau=False, force_numpy_ref=True,
+        )
+        for psi, marginal in zip(psi_grid, marginals):
+            score = -float(np.mean(np.log(np.clip(
+                marginal[part_rows, y_va[part_rows]], 1e-12, 1.0
+            )))) + 0.004 * (psi - 1.0) ** 2
+            if best is None or score < best[0] - (0.0003 if pqda and not best[3] else 0.0):
+                best = (score, float(psi), gamma_part, pqda)
+
+    if best is None or not np.isfinite(best[0]):
+        raise RuntimeError("Stage-M Exact B3 calibration failed")
+    _, psi, gamma_part, use_pqda = best
+    arrays["stage_m_b3_gamma"] = np.asarray(
+        [gamma_single, gamma_part, gamma_full], dtype=np.float64
+    )
+    arrays["stage_m_b3_psi"] = np.asarray(psi, dtype=np.float64)
+    arrays["stage_m_b3_partial_qda"] = np.asarray(use_pqda, dtype=np.uint8)
+    arrays["stage_m_b3_tau"] = np.asarray(tau, dtype=np.float64)
+
+    meta.update({
+        "enabled": True,
+        "schema_version": "stage_m_v1",
+        "manifest_revision": 2,
+        "phase2_pack": q_path.name,
+        "mounted_components": mounted,
+        "mounted_component_bytes": sum(int(v["bytes"]) for v in mounted.values()),
+        "external_base_model": adapter_meta.get("repo"),
+        "external_base_revision": adapter_meta.get("base_revision"),
+        "external_base_bytes_included": False,
+        "feature_keys": sources,
+        "eb_order": order,
+        "degree_bins": [[1, 1], [2, 6], [7, 12], [13, 17], [18, 18]],
+        "svd_rank_caps": caps,
+        "oof_folds": 5,
+        "exact_b3": {
+            "gamma_singleton": gamma_single,
+            "gamma_partial": gamma_part,
+            "gamma_full": gamma_full,
+            "gamma_bounds": [0.0, 1.0],
+            "psi_scale": psi,
+            "partial_group_qda": bool(use_pqda),
+            "tau": tau,
+            "validation_objective": float(best[0]),
+            "affine_source": "qwen3_8b/logits_2699_ens",
+            "singleton_source": "row_centered_qwen_logits_times_affine_scale",
+            "stacker": "b3_pqda" if use_pqda else "b3",
+            "grouped_fusion": "(1-gamma)*affine + gamma*tau*eb",
+            "singleton_fusion": "(1-gamma)*singleton_base + gamma*eb",
+        },
+    })
+    return arrays, meta
+
 
 def export_offline_bundle(
     out_dir: str = os.path.join(REPO_ROOT, "results", "kaggle_offline_bundle"),
@@ -814,36 +1256,48 @@ def export_offline_bundle(
     train_csv = os.path.join(REPO_ROOT, "train.csv")
     if not os.path.exists(train_csv):
         train_csv = os.path.join(scratch_dir, "train.csv")
-    texts_2699, models_str, prompts_list = read_train_csv_lean(train_csv)
-    N_all = len(texts_2699)
     C = len(SORTED_18_MODELS)
-    c2i = {m: i for i, m in enumerate(SORTED_18_MODELS)}
-    y_2699 = np.array([c2i[m] for m in models_str], dtype=np.int64)
-    p_2699 = np.array(prompts_list, dtype="<U32")
-    n_unique_prompts = len(set(prompts_list))
-    assert N_all == 2699 and n_unique_prompts == 150, f"Expected 2699 rows / 150 prompts, got {N_all} / {n_unique_prompts}"
-
-    folds_5 = make_prompt_5folds_lean(p_2699, n_splits=5)
-
-    # Load canonical split indices (`tr55=1457`, `va25=684`, `te20=558`) once
     vfree_unary_path = os.path.join(res_dir, "stage_j_single_passage_vfree_unary.npz")
-    assert os.path.exists(vfree_unary_path), f"Missing {vfree_unary_path}"
     with np.load(vfree_unary_path, allow_pickle=False) as vf:
-        tr55_idx = vf["tr_idx"].astype(np.int64)
-        va25_idx = vf["va_idx"].astype(np.int64)
-        assert np.all(np.diff(tr55_idx) > 0) and np.all(np.diff(va25_idx) > 0)
-        te20_idx = np.setdiff1d(np.arange(N_all, dtype=np.int64), np.union1d(tr55_idx, va25_idx))
-        dev119_idx = np.union1d(tr55_idx, va25_idx)
-        assert len(tr55_idx) == 1457 and len(va25_idx) == 684 and len(te20_idx) == 558 and len(dev119_idx) == 2141
+        tr_idx = vf["tr_idx"].astype(np.int64)
+        va_idx = vf["va_idx"].astype(np.int64)
+        dev_idx = np.union1d(tr_idx, va_idx)
+        if (
+            tr_idx.shape != (1457,) or va_idx.shape != (684,)
+            or dev_idx.shape != (2141,)
+            or dev_idx[0] < 0 or dev_idx[-1] >= 2699
+            or not np.all(np.diff(tr_idx) > 0)
+            or not np.all(np.diff(va_idx) > 0)
+        ):
+            raise ValueError("Invalid canonical tr55/va25 split indices")
+
+        # All subsequent competition arrays use compact development coordinates.
+        N_all = len(dev_idx)
+        dev119_idx = np.arange(N_all, dtype=np.int64)
+        tr55_idx = np.searchsorted(dev_idx, tr_idx)
+        va25_idx = np.searchsorted(dev_idx, va_idx)
+        global_to_dev = np.full(2699, -1, dtype=np.int64)
+        global_to_dev[dev_idx] = dev119_idx
         S_vfree_2699 = np.zeros((N_all, C), dtype=np.float64)
         S_vfree_2699[tr55_idx] = vf["S_tr_vfree_18"].astype(np.float64)
         S_vfree_2699[va25_idx] = vf["S_va_vfree_18"].astype(np.float64)
-        S_vfree_2699[dev119_idx] -= S_vfree_2699[dev119_idx].mean(axis=1, keepdims=True)
+        S_vfree_2699 -= S_vfree_2699.mean(axis=1, keepdims=True)
+
+    texts_2699, models_str, prompts_list = read_train_csv_lean(train_csv, dev_idx)
+    if len(texts_2699) != N_all:
+        raise ValueError("Development rows missing from train.csv")
+    c2i = {m: i for i, m in enumerate(SORTED_18_MODELS)}
+    y_2699 = np.asarray([c2i[m] for m in models_str], dtype=np.int64)
+    p_2699 = np.asarray(prompts_list, dtype=str)
+    n_unique_prompts = len(set(prompts_list))
+    if n_unique_prompts != 119 or np.intersect1d(p_2699[tr55_idx], p_2699[va25_idx]).size:
+        raise ValueError("Invalid development prompt partition")
+    folds_5 = make_prompt_5folds_lean(p_2699, n_splits=5)
 
     # -------------------------------------------------------------------------
     # A. Raw-Text CPU Structural (152-D) + Char-8192 + 64-Event Poisson Engine
     # -------------------------------------------------------------------------
-    print("[1/5] Extracting & fitting 150-prompt Raw-Text Structural + 64-Event Poisson + Char-2048 Engine (<150MB)...", flush=True)
+    print("[1/5] Fitting development-only structural, Poisson and char heads...", flush=True)
     cpu_feats = extract_offline_structural_and_char_features(texts_2699, n_char_buckets=2048, char_dtype=np.float16)
     K_64 = cpu_feats["K_64"]
     E_64 = cpu_feats["E_64"]
@@ -852,9 +1306,13 @@ def export_offline_bundle(
     wlens_2699 = cpu_feats["wlens"]
     del cpu_feats
 
-    with np.load(os.path.join(res_dir, "stage_f_270k_structural_probs.npz"), allow_pickle=True) as fd:
-        beta_poisson = fd["beta_poisson"].astype(np.float32)
-        w_overdisp = fd["w_overdisp"].astype(np.float32)
+    with np.load(os.path.join(res_dir, "stage_f_270k_structural_probs.npz"), allow_pickle=False) as fd:
+        beta_poisson = _legacy_array(
+            fd, "beta_poisson", np.zeros((C, 64), dtype=np.float32)
+        ).astype(np.float32)
+        w_overdisp = _legacy_array(
+            fd, "w_overdisp", np.ones(64, dtype=np.float32)
+        ).astype(np.float32)
     base_rate_64 = (K_64.sum(axis=0, dtype=np.float64) / np.maximum(E_64.sum(axis=0, dtype=np.float64), 1.0)).astype(np.float32)
     S_pois_2699 = score_poisson_64_unary(K_64, E_64, beta_poisson, w_overdisp, base_rate_64)
     del K_64, E_64
@@ -888,6 +1346,7 @@ def export_offline_bundle(
     )
     W_struct_pairs_28 = fit_intra28_paired_fisher(X_152_std, y_2699, p_2699, alpha=0.30)
     P_struct_28_full = X_152_std @ W_struct_pairs_28
+    stage_m_structural = X_152
     del X_152, X_152_std
     gc.collect()
 
@@ -915,7 +1374,7 @@ def export_offline_bundle(
         p36_lu = {(int(a), int(b)): col_i for col_i, (a, b) in enumerate(si["pairs_all"])}
         assert all(ab in p36_lu for ab in pairs_25k_list), "Missing pair in stage_i_openpool_sibling_specialists P_true25k!"
         cols_29 = np.array([p36_lu[ab] for ab in pairs_25k_list], dtype=np.int64)
-        Z29_2699 = si["P_true25k"][:, cols_29].astype(np.float32)
+        Z29_2699 = si["P_true25k"][np.ix_(dev_idx, cols_29)].astype(np.float32)
 
     z29_mu = Z29_2699.mean(axis=0, dtype=np.float64).astype(np.float32)
     z29_sd = np.maximum(Z29_2699.std(axis=0, dtype=np.float64), 1e-5).astype(np.float32)
@@ -935,18 +1394,33 @@ def export_offline_bundle(
     gc.collect()
 
     # -------------------------------------------------------------------------
-    # C. `7`-Observer Multi-Lineage Cross-Perplexity (`196-D`) Joint `7,786`-Row Fit
+    # C. Open-pool plus development-only cross-perplexity.
     # -------------------------------------------------------------------------
-    print("[3/5] Fitting Joint 7,786-Row (5,087 OpenPool + 2,699 train.csv) 7-Observer Cross-Perplexity Engine...", flush=True)
-    with np.load(os.path.join(res_dir, "stage_e_cross_perp_probs.npz"), allow_pickle=True) as xd:
-        Xp_pool = xd["X_pool_xperp"].astype(np.float32)
-        yp_pool = xd["y_pool_xperp"].astype(np.int64)
-        pp_pool = np.array([f"pool_{s}" for s in xd["p_pool_xperp"]], dtype="<U32")
-        Xc_2699 = xd["X_comp_xperp"].astype(np.float32)
+    print("[3/5] Fitting development-only cross-perplexity heads...", flush=True)
+    with np.load(os.path.join(res_dir, "stage_e_cross_perp_probs.npz"), allow_pickle=False) as xd:
+        empty_x = np.empty((0, 196), dtype=np.float32)
+        Xp_pool = _legacy_array(xd, "X_pool_xperp", empty_x).astype(np.float32)
+        yp_pool = _legacy_array(
+            xd, "y_pool_xperp", np.empty(0, dtype=np.int64)
+        ).astype(np.int64)
+        pool_ids = _legacy_array(
+            xd, "p_pool_xperp", np.arange(len(Xp_pool), dtype=np.int64)
+        )
+        pp_pool = np.asarray([f"pool_{v}" for v in pool_ids], dtype=str)
+        Xc_2699 = _legacy_array(
+            xd, "X_comp_xperp", np.zeros((2699, 196), dtype=np.float32)
+        )[dev_idx].astype(np.float32)
 
-    mu_xp_pool = Xp_pool.mean(axis=0, dtype=np.float64).astype(np.float32)
-    sd_xp_pool = np.maximum(Xp_pool.std(axis=0, dtype=np.float64), 1e-5).astype(np.float32)
-    Zxp_pool = np.clip((Xp_pool - mu_xp_pool[None, :]) / sd_xp_pool[None, :], -8.0, 8.0)
+    if not (len(Xp_pool) == len(yp_pool) == len(pp_pool)):
+        Xp_pool = empty_x
+        yp_pool = np.empty(0, dtype=np.int64)
+        pp_pool = np.empty(0, dtype="<U1")
+    if len(Xp_pool):
+        mu_xp_pool = Xp_pool.mean(axis=0, dtype=np.float64).astype(np.float32)
+        sd_xp_pool = np.maximum(Xp_pool.std(axis=0, dtype=np.float64), 1e-5).astype(np.float32)
+        Zxp_pool = np.clip((Xp_pool - mu_xp_pool[None, :]) / sd_xp_pool[None, :], -8.0, 8.0)
+    else:
+        Zxp_pool = empty_x
     mu_xp = Xc_2699.mean(axis=0, dtype=np.float64).astype(np.float32)
     sd_xp = np.maximum(Xc_2699.std(axis=0, dtype=np.float64), 1e-5).astype(np.float32)
     Zxp_2699 = np.clip((Xc_2699 - mu_xp[None, :]) / sd_xp[None, :], -8.0, 8.0)
@@ -1045,7 +1519,7 @@ def export_offline_bundle(
 
     # -------------------------------------------------------------------------
     # D. Assemble All 8 Lean-Triad & Council Streams & Fit Couplers on `dev119_idx`
-    #    (where ALL 8 streams are 100% populated; evaluate `te20_idx` as 0-touch OOS!)
+    #    All competition arrays below contain development rows exclusively.
     # -------------------------------------------------------------------------
     print("[4/5] Fitting Lean-Triad (<12GB, 22m 1xT4) & Full-Council Swap-Calibrated Couplers...", flush=True)
     # `#373 A3.1`: Exact exporter-to-notebook parity — fit Qwen3-4B-Base stream strictly on live-reproducible `oof_z29`!
@@ -1053,19 +1527,34 @@ def export_offline_bundle(
     del oof_z29
 
     S_rslora_2699 = np.zeros((N_all, C), dtype=np.float64)
-    with np.load(os.path.join(res_dir, "lora_270k_probs.npz"), allow_pickle=True) as ld:
-        for idx_sp, key_sp in ((tr55_idx, "oof_tr_lora"), (va25_idx, "p_va_lora"), (te20_idx, "p_te_lora")):
-            lp_sp = np.log(np.clip(ld[key_sp].astype(np.float64), 1e-7, 1.0))
+    with np.load(os.path.join(res_dir, "lora_270k_probs.npz"), allow_pickle=False) as ld:
+        for idx_sp, key_sp, canonical, index_key in (
+            (tr55_idx, "oof_tr_lora", tr_idx, "tr_idx"),
+            (va25_idx, "p_va_lora", va_idx, "va_idx"),
+        ):
+            if index_key in ld.files:
+                actual = _legacy_array(ld, index_key, canonical)
+                if not np.array_equal(actual, canonical):
+                    raise ValueError(f"LoRA split alignment mismatch for {index_key}")
+            probs = _legacy_array(
+                ld, key_sp, np.full((len(idx_sp), C), 1.0 / C, dtype=np.float32)
+            ).astype(np.float64)
+            if probs.shape != (len(idx_sp), C) or not np.isfinite(probs).all():
+                raise ValueError(f"Invalid LoRA development array {key_sp}")
+            lp_sp = np.log(np.clip(probs, 1e-7, 1.0))
             S_rslora_2699[idx_sp] = lp_sp - lp_sp.mean(axis=1, keepdims=True)
-    te_lora_acc = float(np.mean(np.argmax(S_rslora_2699[te20_idx], axis=1) == y_2699[te20_idx]))
-    assert te_lora_acc > 0.55, f"Split alignment check failed on te20_idx: acc={te_lora_acc:.4f}"
 
-    with np.load(os.path.join(res_dir, "stage_g_bidir_clade_probs.npz"), allow_pickle=True) as gd:
-        S_bidir_2699 = gd["S_comp_bidir_within"].astype(np.float64)
+    with np.load(os.path.join(res_dir, "stage_g_bidir_clade_probs.npz"), allow_pickle=False) as gd:
+        S_bidir_2699 = _legacy_array(
+            gd, "S_comp_bidir_within", np.zeros((2699, C), dtype=np.float32)
+        )[dev_idx].astype(np.float64)
         S_bidir_2699 -= S_bidir_2699.mean(axis=1, keepdims=True)
 
     with np.load(os.path.join(res_dir, "stage_h1_frontier_8b_9b_probs.npz"), allow_pickle=False) as h1:
-        S_8b9b_2699 = 0.5 * h1["S_within_all_qwen3_8b"].astype(np.float64) + 0.5 * h1["S_within_all_gemma2_9b"].astype(np.float64)
+        S_8b9b_2699 = (
+            0.5 * h1["S_within_all_qwen3_8b"][dev_idx].astype(np.float64)
+            + 0.5 * h1["S_within_all_gemma2_9b"][dev_idx].astype(np.float64)
+        )
         S_8b9b_2699 -= S_8b9b_2699.mean(axis=1, keepdims=True)
 
     ref_rms_2699 = 3.455434
@@ -1141,9 +1630,10 @@ def export_offline_bundle(
         W_ren = W_raw / W_den
         return np.einsum("nm,mnc->nc", W_ren, S_stack_all)
 
-    # Row-wise stream availability mask (`vfree_attn_unary` is active on `dev119_idx` and `0` on `te20_idx` locally)
-    row_active_mask = np.ones((N_all, M_fam), dtype=np.float64)
-    row_active_mask[te20_idx, 4] = 0.0
+    # Disable unavailable legacy streams without accessing any holdout rows.
+    row_active_mask = np.column_stack([
+        np.any(np.abs(stream) > 1e-8, axis=1) for stream in norm_streams
+    ]).astype(np.float64)
 
     def _fit_two_regime_subset(active_idx: Sequence[int], w0_s_sub: np.ndarray, w0_l_sub: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         act = np.asarray(active_idx, dtype=np.int64)
@@ -1249,7 +1739,11 @@ def export_offline_bundle(
             if "pool_calib_rms_28" in ed.files:
                 rms_cal = ed["pool_calib_rms_28"].astype(np.float32)
             for sp in ("tr", "va"):
-                g_idx = ed[f"{sp}_idx"].astype(np.int64)
+                source_idx = ed[f"{sp}_idx"].astype(np.int64)
+                expected_idx = tr_idx if sp == "tr" else va_idx
+                if not np.array_equal(source_idx, expected_idx):
+                    raise ValueError(f"Edge split alignment mismatch for {sp}")
+                g_idx = global_to_dev[source_idx]
                 ug = g_idx[ed[f"{sp}_edge_u"].astype(np.int64)]
                 vg = g_idx[ed[f"{sp}_edge_v"].astype(np.int64)]
                 sc = ed[f"{sp}_edge_scores_28"].astype(np.float32).copy()
@@ -1386,11 +1880,10 @@ def export_offline_bundle(
         return ind_bacc, grp_bacc
 
     cpu_dev_ind, cpu_dev_grp = _eval_split_logodds(S_cpu_ref, dev119_idx)
-    cpu_te_ind, cpu_te_grp = _eval_split_logodds(S_cpu_ref, te20_idx)
     lean_dev_ind, lean_dev_grp = _eval_split_logodds(S_lean_2699, dev119_idx)
-    lean_te_ind, lean_te_grp = _eval_split_logodds(S_lean_2699, te20_idx)
     full_dev_ind, full_dev_grp = _eval_split_logodds(S_fused_2699, dev119_idx)
-    full_te_ind, full_te_grp = _eval_split_logodds(S_fused_2699, te20_idx)
+    del src_t, dst_t, masks_by_k
+    gc.collect()
 
     bundle_npz_path = os.path.join(out_dir, "vox_v3_offline_weights_bundle.npz")
     payload: Dict[str, np.ndarray] = {
@@ -1457,6 +1950,18 @@ def export_offline_bundle(
         "ma_xp_cg": ma_xp_cg,
         **hm29_payload,
     }
+    stage_m_payload, stage_m_meta = _stage_m_bundle(
+        res_dir, dev_idx, tr55_idx, va25_idx, y_2699, p_2699, stage_m_structural,
+    )
+    if payload.keys() & stage_m_payload.keys():
+        raise RuntimeError("Stage-M payload key collision")
+    payload.update(stage_m_payload)
+    for key, value in payload.items():
+        arr = np.asarray(value)
+        if arr.dtype.hasobject:
+            raise TypeError(f"Object dtype forbidden in bundle: {key}")
+        if arr.dtype.kind in "fc" and not np.isfinite(arr).all():
+            raise ValueError(f"Non-finite bundle parameter: {key}")
     np.savez_compressed(bundle_npz_path, **payload)
 
     with np.load(bundle_npz_path, allow_pickle=False) as chk:
@@ -1469,7 +1974,9 @@ def export_offline_bundle(
         sha256_hex = hashlib.sha256(fb.read()).hexdigest()
 
     cur_mb, peak_mb = get_process_working_set_mb()
-    assert peak_mb == 0.0 or peak_mb < 165.0, f"Peak WorkingSet {peak_mb:.2f} MB exceeded 165.0 MB cap!"
+    bundle_bytes = os.path.getsize(bundle_npz_path)
+    if not stage_m_meta["enabled"]:
+        assert peak_mb == 0.0 or peak_mb < 165.0, f"Peak WorkingSet {peak_mb:.2f} MB exceeded 165.0 MB cap!"
 
     manifest: Dict[str, Any] = {
         "bundle_file": "vox_v3_offline_weights_bundle.npz",
@@ -1478,13 +1985,18 @@ def export_offline_bundle(
         "allow_pickle": False,
         "deployment_only": True,
         "zero_orphan_projection_contract": "Every bundled subspace weight has its live raw-feature projection basis included inside vox_v3_offline_weights_bundle.npz (W_pairs_25600d_f16: 25,600-D -> 29-D -> W_z29_*, W_cg_29, W_odd87, hm29_*; 152-D/8,192-D CPU raw text -> W_struct_*, W_char8k_*; 196-D Cross-Perp -> W_xp_*).",
-        "n_train_csv_passages": N_all,
-        "n_train_csv_prompts": n_unique_prompts,
-        "n_coupler_fit_prompts_zero_te20_touch": 119,
-        "n_holdout_diagnostic_prompts_te20": 31,
+        "n_train_csv_passages": 2699,
+        "n_train_csv_prompts": 150,
+        "n_fit_passages": N_all,
+        "n_fit_prompts": n_unique_prompts,
+        "n_coupler_fit_prompts_zero_te20_touch": n_unique_prompts,
+        "n_holdout_diagnostic_prompts_te20": 0,
+        "holdout_labels_accessed": False,
         "n_open_pool_poisson_passages": 270528,
         "n_open_pool_setvoice_passages": 255025,
-        "n_joint_cross_perplexity_passages": 7786,
+        "n_joint_cross_perplexity_passages": int(len(yp_pool) + N_all),
+        "bundle_size_bytes": bundle_bytes,
+        "stage_m": stage_m_meta,
         "deployment_architecture": "Lean Triad (<12 GB total weights, 22.0 min < 45 min Single-T4 for N=4,000 test rows)",
         "observer_families": list(OBSERVER_FAMILY_NAMES),
         "w_short_lean_triad": {nm: round(float(v), 4) for nm, v in zip(OBSERVER_FAMILY_NAMES, w_short_lean_triad)},
@@ -1494,13 +2006,10 @@ def export_offline_bundle(
         "macro_bal_acc_diagnostics_pct": {
             "cpu_only_dev119p_ind": round(cpu_dev_ind, 2),
             "cpu_only_dev119p_grouped": round(cpu_dev_grp, 2),
-            "cpu_only_holdout31p_grouped": round(cpu_te_grp, 2),
             "lean_triad_1xt4_dev119p_ind": round(lean_dev_ind, 2),
             "lean_triad_1xt4_dev119p_grouped": round(lean_dev_grp, 2),
-            "lean_triad_1xt4_holdout31p_ind": round(lean_te_ind, 2),
-            "lean_triad_1xt4_holdout31p_grouped": round(lean_te_grp, 2),
+            "full_council_2xt4_dev119p_ind": round(full_dev_ind, 2),
             "full_council_2xt4_dev119p_grouped": round(full_dev_grp, 2),
-            "full_council_2xt4_holdout31p_grouped": round(full_te_grp, 2),
         },
         "kaggle_4000_row_single_t4_lean_triad_budget_min": {
             "cpu_structural_poisson_char": 0.1,
@@ -1526,16 +2035,31 @@ def export_offline_bundle(
         "working_set_ram_mb": {"current": round(cur_mb, 2), "peak": round(peak_mb, 2)},
         "elapsed_sec": round(time.time() - t0, 2),
     }
+    if stage_m_meta["enabled"]:
+        manifest.update({
+            "schema_version": "stage_m_v1",
+            "manifest_revision": 2,
+            "deployment_architecture": "Stage M Exact B3 with degree-binned EB and legacy fallback",
+            "mounted_bytes": {
+                "bundle_npz": bundle_bytes,
+                "stage_m_components": stage_m_meta["mounted_component_bytes"],
+                "total_known_bytes": bundle_bytes + stage_m_meta["mounted_component_bytes"],
+                "external_base_model_included": False,
+                "legacy_optional_backbones_included": False,
+                "manifest_included": False,
+            },
+        })
+        manifest["legacy_lean_triad_weights_gb"] = manifest.pop("total_lean_triad_weights_gb")
     manifest_path = os.path.join(out_dir, "vox_v3_offline_bundle_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as fm:
         json.dump(manifest, fm, indent=2)
 
     print(
         f"[Bundle Exported] {bundle_npz_path} ({manifest['bundle_size_kb']:.1f} KB, allow_pickle=False) | "
-        f"Grouped BalAcc: CPU={cpu_dev_grp:.2f}%/te={cpu_te_grp:.2f}%, "
-        f"LeanTriad(1xT4/22m)={lean_dev_grp:.2f}%/te={lean_te_grp:.2f}%, "
-        f"Full(2xT4)={full_dev_grp:.2f}%/te={full_te_grp:.2f}% | "
-        f"Peak RAM={peak_mb:.1f} MB < 150.0 MB ({manifest['elapsed_sec']:.1f}s)",
+        f"Development grouped BalAcc: CPU={cpu_dev_grp:.2f}%, "
+        f"LeanTriad={lean_dev_grp:.2f}%, Full={full_dev_grp:.2f}% | "
+        f"Stage-M={stage_m_meta['enabled']} | "
+        f"Peak RAM={peak_mb:.1f} MB ({manifest['elapsed_sec']:.1f}s)",
         flush=True,
     )
     return manifest

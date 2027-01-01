@@ -128,7 +128,7 @@ CELL_0_MD = r"""
 **Competition Deliverable:** `./submission.parquet` (`columns = ['id', 'model']`, 18-Class Macro Balanced Accuracy)
 **Runtime Contract:** `Internet Disabled` (`local_files_only=True, trust_remote_code=False` everywhere), pre-fitted `vox_v3_offline_weights_bundle.npz` (`allow_pickle=False`, zero 12-hour `270k` Open-Pool re-extraction!).
 
-### Single-T4 `< 45 min` (`~22 min` at `N = 4,000`) Architecture
+### Single-T4 Architecture — global 540-minute deadline, mounted weights < 12,000,000,000 bytes, sequential VRAM ≤ 11.5 GiB
 1. **Always-Active Raw-Text Structural (`152-D`), `64`-Event Overdispersed Poisson & `8,192-D` Topic-Masked `char_wb` Engine (`~0.1 min` CPU)** — guarantees real predictions and schema-valid `submission.parquet` even on `N = 1` / `N = 3` empty-string interactive commits or CPU smoke runs.
 2. **Single-Load `Qwen/Qwen3-4B-Base` (`8.05 GB` fp16) with In-Place `18 MB` Dual-Band `rsLoRA` Toggle (`~16.5 min` 1x T4)**:
    - *Pass 1 (`rsLoRA` toggled OFF)*: extracts `10`-view `25,600-D` representations (`-> 29-D` Open-Pool Fisher subspace `W_pairs_25600d_f16`) + streaming 3-band (`L1..6`, `L10..16`, `L20..28`) Value-Free (`V`-free `QK^T`) attention-routing topology (`O(B * H * T^2)` single-layer hook scratch).
@@ -280,6 +280,55 @@ def discover_kaggle_offline_assets(
         "xperp_observer_dirs": [],
     }
 
+    found["stage_m_readers"] = []
+    found["qwen3_8b_base_dir"] = None
+    reserved = set()
+    scanned = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for directory, children, files in os.walk(root):
+            children[:] = sorted(
+                x for x in children
+                if not x.startswith(".") and x not in ("__pycache__", "node_modules", "venv")
+            )
+            directory = os.path.realpath(directory)
+            if directory in scanned:
+                children.clear()
+                continue
+            scanned.add(directory)
+            if "reader_manifest.json" in files:
+                with open(os.path.join(directory, "reader_manifest.json"), encoding="utf-8") as fh:
+                    manifest = json.load(fh)
+                if manifest.get("schema_version") == "stage_m_v1":
+                    reserved.add(directory)
+                    tag = manifest.get("backbone") or manifest.get("tag")
+                    if tag in ("qwen3_8b", "modernbert_base", "roberta_base"):
+                        found["stage_m_readers"].append({
+                            "tag": tag, "path": directory, "manifest": manifest,
+                        })
+            if "config.json" in files and any(
+                f.endswith((".safetensors", ".bin")) for f in files
+            ):
+                try:
+                    with open(os.path.join(directory, "config.json"), encoding="utf-8") as fh:
+                        cfg8 = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if (
+                    cfg8.get("model_type") == "qwen3"
+                    and int(cfg8.get("hidden_size") or 0) == 4096
+                    and int(cfg8.get("num_hidden_layers") or 0) == 36
+                ):
+                    reserved.add(directory)
+                    if found["qwen3_8b_base_dir"] is None:
+                        found["qwen3_8b_base_dir"] = directory
+
+    found["stage_m_readers"].sort(key=lambda x: (x["tag"], x["path"]))
+    for reader in found["stage_m_readers"]:
+        if reader["tag"] == "qwen3_8b":
+            reader["base_dir"] = found["qwen3_8b_base_dir"]
+
     visited_dirs: set[str] = set()
     for root in roots:
         if os.path.isfile(root):
@@ -310,6 +359,11 @@ def discover_kaggle_offline_assets(
                 found["train_csv"] = os.path.join(dirpath, "train.csv")
             if "vox_v3_offline_weights_bundle.npz" in fset and found["bundle_npz"] is None:
                 found["bundle_npz"] = os.path.join(dirpath, "vox_v3_offline_weights_bundle.npz")
+
+            canonical_dir = os.path.realpath(dirpath)
+            if any(canonical_dir == p or canonical_dir.startswith(p + os.sep) for p in reserved):
+                dirnames.clear()
+                continue
 
             for fn in filenames:
                 low_fn = fn.lower()
@@ -1571,7 +1625,7 @@ def make_ambiguity_gated_cross_encoder_scorer(
         tok = AutoTokenizer.from_pretrained(tdir, local_files_only=True, trust_remote_code=False)
         mod = AutoModelForSequenceClassification.from_pretrained(
             tdir, local_files_only=True, trust_remote_code=False, torch_dtype=dt
-        ).to(device).eval()
+        ).eval()
         models_loaded.append((tok, mod))
 
     if not models_loaded:
@@ -1593,10 +1647,16 @@ def make_ambiguity_gated_cross_encoder_scorer(
                 tx_b = [clean_texts[v] for _, v in chunk] + [clean_texts[u] for u, _ in chunk]
                 acc_c = np.zeros((m_c, 28), dtype=np.float64)
                 for tok, mod in models_loaded:
-                    enc = tok(tx_a, tx_b, padding=True, truncation=True, max_length=max_len, return_tensors="pt")
-                    enc = _filter_enc_for_model(mod, enc, device)
-                    out_2m = mod(**enc).logits.float().cpu().numpy().astype(np.float64)
-                    acc_c += 0.5 * (out_2m[:m_c] - out_2m[m_c:])
+                    mod.to(device)
+                    try:
+                        enc = tok(tx_a, tx_b, padding=True, truncation=True, max_length=max_len, return_tensors="pt")
+                        enc = _filter_enc_for_model(mod, enc, device)
+                        out_2m = mod(**enc).logits.float().cpu().numpy().astype(np.float64)
+                        acc_c += 0.5 * (out_2m[:m_c] - out_2m[m_c:])
+                        del enc
+                    finally:
+                        if len(models_loaded) > 1:
+                            mod.cpu()
                 acc_c /= float(len(models_loaded))
                 acc_norm = (acc_c / rms_safe[None, :]).astype(np.float32)
                 for bi, uv_key in enumerate(chunk):
@@ -2187,13 +2247,25 @@ def run_vox_v3_kaggle_offline_submission(
     output_parquet: str = "submission.parquet",
     extra_search_roots: Sequence[str] = (),
     allow_gpu_backbones: bool = True,
-    wallclock_budget_min: float = 42.0,
+    wallclock_budget_min: float = 540.0,
 ) -> Dict[str, Any]:
     '''
     Complete End-to-End Offline Kaggle Code-Competition Runner (`N = 0, 1, 3, 120, 360, 4000+`).
     '''
-    t0 = time.time()
+    t0 = time.monotonic()
+    budget = float(wallclock_budget_min)
+    if not math.isfinite(budget) or budget <= 0.0:
+        raise ValueError("wallclock_budget_min must be finite and positive")
+    deadline = t0 + 60.0 * min(budget, 540.0)
+
+    def remaining(stage: str, reserve_sec: float = 0.0) -> float:
+        left = deadline - time.monotonic()
+        if left <= reserve_sec:
+            raise TimeoutError(f"{stage}: {left:.1f}s remaining, {reserve_sec:.1f}s reserved")
+        return left
+
     assets = discover_kaggle_offline_assets(extra_roots=extra_search_roots)
+    remaining("asset discovery")
 
     if test_ids_override is not None and test_texts_override is not None:
         ids = [str(x) for x in test_ids_override]
@@ -2210,13 +2282,23 @@ def run_vox_v3_kaggle_offline_submission(
     b_path = bundle_npz_path or assets["bundle_npz"]
     if b_path is None or not os.path.exists(b_path):
         raise FileNotFoundError("Could not locate `vox_v3_offline_weights_bundle.npz` (`allow_pickle=False`).")
+    if len(ids) != N:
+        raise ValueError("Test IDs and texts have different lengths")
+    gpu_requested = bool(allow_gpu_backbones and N and (
+        assets["stage_m_readers"] or assets["qwen3_4b_base_dir"]
+        or assets["compact_reader_dirs"] or assets["cross_encoder_twin_dirs"]
+    ))
+    preflight = stage_m_preflight(assets, b_path, gpu_requested)
+    remaining("weight preflight")
     with np.load(b_path, allow_pickle=False) as b_npz:
         bundle = {k: b_npz[k] for k in b_npz.files}
 
+    remaining("prompt clustering")
     # 1. Blind 100%-Sparse `O(N*K)` Prompt Clustering (`min_df=1` always, `#K1/#K2/BugB` fixed!)
     clusterer = AdaptiveDegreePromptClusterer(max_group_size=18)
     _, groups, cohesions = clusterer.predict_clusters(clean_texts)
 
+    remaining("CPU feature extraction")
     # 2. Always-Active Raw-Text Structural (152-D) + 64-Event Poisson + 4,096-D Masked Char-WB Streams
     n_cb = int(bundle["W_char8k_unary_f16"].shape[0])
     cpu_feats = extract_offline_structural_and_char_features(clean_texts, n_char_buckets=n_cb, char_dtype=np.float16)
@@ -2231,9 +2313,26 @@ def run_vox_v3_kaggle_offline_submission(
     tok_lens: Optional[np.ndarray] = None
     ce_edge_fn: Optional[Callable[[int, int, Tuple[int, int]], float]] = None
 
-    # 3. Lean-Triad GPU Neural Extraction (`< 12 GB`, `< 45 min` 1x T4) when mounted!
-    if allow_gpu_backbones and N > 0:
+    stage_m_outputs = []
+    calibration = None
+    if gpu_requested and assets["stage_m_readers"]:
+        remaining("Stage-M calibration data", 120.0)
+        calibration = stage_m_calibration_rows(assets["train_csv"])
+        reader_texts = calibration["texts"] + clean_texts
+        for reader in assets["stage_m_readers"]:
+            remaining(reader["tag"], 120.0)
+            try:
+                result = run_stage_m_reader(reader, reader_texts, deadline=deadline - 120.0)
+                stage_m_outputs.append(result)
+            finally:
+                stage_m_release_gpu()
+            remaining(reader["tag"] + " completed", 60.0)
+        del reader_texts
+
+    # Stage-M readers supersede the legacy neural ensemble when mounted.
+    if gpu_requested and not stage_m_outputs:
         if assets["qwen3_4b_base_dir"] is not None:
+            remaining("legacy Qwen3-4B", 240.0)
             q_out = run_single_load_qwen3_4b_with_inplace_rslora_toggle(
                 clean_texts,
                 groups,
@@ -2249,19 +2348,21 @@ def run_vox_v3_kaggle_offline_submission(
             tok_lens = q_out["tok_lens"]
 
         if assets["compact_reader_dirs"]:
+            stage_m_release_gpu()
+            remaining("compact readers", 180.0)
             S_rdr = run_compact_single_passage_readers(clean_texts, assets["compact_reader_dirs"])
             if S_rdr is not None:
                 active_streams[5] = S_rdr
 
-        if assets["cross_encoder_twin_dirs"]:
-            elapsed_min = (time.time() - t0) / 60.0
-            if elapsed_min <= wallclock_budget_min - 4.0:
-                ce_edge_fn = make_ambiguity_gated_cross_encoder_scorer(
-                    clean_texts,
-                    assets["cross_encoder_twin_dirs"],
-                    bundle["pool_calib_rms_ce_28"],
-                )
+        stage_m_release_gpu()
+        if assets["cross_encoder_twin_dirs"] and remaining("cross-encoder preflight") > 240.0:
+            ce_edge_fn = make_ambiguity_gated_cross_encoder_scorer(
+                clean_texts,
+                assets["cross_encoder_twin_dirs"],
+                bundle["pool_calib_rms_ce_28"],
+            )
 
+    remaining("stream fusion")
     # 4. Frozen RMS Scale Normalization + Automatic Active-Stream Two-Regime Simplex Renormalization
     scales = bundle["stream_rms_scales"].astype(np.float64)
     use_lean = (6 not in active_streams) and (7 not in active_streams)
@@ -2293,7 +2394,20 @@ def run_vox_v3_kaggle_offline_submission(
         S_fused -= np.mean(S_fused, axis=1, keepdims=True)
 
     # 5. Pass-1 Subset-Permanent -> Dynamic Partial-Clade Hodge/Helmert & Ambiguity-Gated Twins -> Macro-BA Injective Decode
-    M_pass1 = batched_subset_permanent_marginals(S_fused, groups, tau=0.55, dtype=np.float32)
+    remaining("subset permanent")
+    stage_m_report = {}
+    if stage_m_outputs:
+        S_fused, G_by_m, stage_m_report = stage_m_fuse_exact_b3(
+            stage_m_outputs, calibration, groups, remaining
+        )
+        remaining("Stage-M exact B3")
+        M_pass1 = batched_exact_b3_subset_marginalized_permanent(
+            S_fused, groups, G_by_m=G_by_m, tau=0.55, psi_scale=1.0,
+            dtype=np.float64, scale_singletons_by_tau=False,
+        )
+    else:
+        M_pass1 = batched_subset_permanent_marginals(S_fused, groups, tau=0.55, dtype=np.float32)
+    remaining("partial-clade refinement")
     amb_min = float(bundle["ce_ambiguity_gate_min"][0]) if "ce_ambiguity_gate_min" in bundle else 0.12
     M_post, edge_stats = refine_partial_clades_hodge_helmert_and_twins(
         M_pass1,
@@ -2308,11 +2422,17 @@ def run_vox_v3_kaggle_offline_submission(
         ce_edge_fn=ce_edge_fn,
         ambiguity_min=amb_min,
     )
+    remaining("injective decode")
     pred_idx = decode_macro_balanced_injective(M_post, S_fused, groups, cohesions=cohesions)
+    remaining("Parquet serialization")
     sub_report = write_and_validate_submission_parquet(ids, pred_idx, groups, cohesions, output_parquet=output_parquet)
+    remaining("Parquet validation")
     sub_report["active_observer_streams"] = [OBSERVER_FAMILY_NAMES[k] for k in sorted(active_streams.keys())]
     sub_report["edge_stats"] = edge_stats
-    sub_report["elapsed_sec"] = round(time.time() - t0, 3)
+    sub_report["preflight"] = preflight
+    sub_report["stage_m"] = stage_m_report
+    sub_report["active_observer_streams"].extend(r["tag"] for r in stage_m_outputs)
+    sub_report["elapsed_sec"] = round(time.monotonic() - t0, 3)
     return sub_report
 """
 
@@ -2324,6 +2444,457 @@ if __name__ == "__main__" and os.environ.get("VOX_V3_SKIP_AUTORUN", "0") != "1":
         print("[VOX-V3 Offline Submission Complete]", json.dumps(_summary, indent=2))
     else:
         print("[VOX-V3 Offline Notebook Loaded] Mount `/kaggle/input/name-that-llm` + `vox_v3_offline_weights_bundle.npz` to auto-generate `submission.parquet`.")
+"""
+
+
+def _stage_m_definitions(relative_path: str, names: str) -> str:
+    """Embed only explicitly selected local definitions. Never import a training script."""
+    path = os.path.join(REPO_ROOT, relative_path)
+    with open(path, encoding="utf-8-sig") as fh:
+        tree = ast.parse(fh.read(), filename=path)
+    nodes = list(tree.body)
+    for node in tree.body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "HAS_TORCH":
+            nodes.extend(node.body)
+    definitions = {
+        node.name: node for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+    }
+    selected = []
+    for name in names.split():
+        if name not in definitions:
+            raise RuntimeError(f"Missing Stage-M definition {name} in {relative_path}")
+        selected.append(ast.unparse(definitions[name]))
+    return "\n\n".join(selected)
+
+
+def _stage_m_notebook_cell() -> str:
+    import textwrap
+
+    qwen = "scripts/colab_stage_m_qwen3_8b_qlora_270k.py"
+    bert = "scripts/colab_stage_m_bidirectional_large_backbone.py"
+    exact = "src/ntl_ext/stage_m_set_transformer_and_domain_adapt.py"
+    stage_k = "src/ntl_ext/stage_k_kaggle_uneven_batch_decoder.py"
+
+    core = "\n\n".join([
+        "from __future__ import annotations\n"
+        "import zlib\n"
+        "from scipy.linalg import cholesky, solve_triangular, svd\n"
+        "from scipy.optimize import minimize, minimize_scalar\n"
+        "from sklearn.model_selection import GroupKFold\n"
+        "_MASK_BITS_CACHE = {}",
+        _stage_m_definitions(qwen, "stage_m_spow75_unit_l2_rows"),
+        _stage_m_definitions(stage_k, "_overmerged_capacity_sinkhorn"),
+        _stage_m_definitions(exact, """
+            _oas_shrinkage_alpha _solve_exact_fwl_centroids _prompt_groups_from_pids
+            ExactTwoFactorLOOEMModel fit_tr_oof_simplex_blender degree_bin_key
+            fit_degree_binned_eb_stacker _get_cached_mask_bits _build_bwd_init_for_psi
+            batched_exact_b3_subset_marginalized_permanent_numpy_ref
+        """),
+    ])
+    causal = _stage_m_definitions(qwen, """
+        select_reader_b_layer_indices select_reader_b_extra_eval_layer_indices
+        build_reader_view_names _find_transformer_layers CausalSelectiveHookReader
+        _is_4bit_quantized_tensor _is_floating_tensor align_causal_reader_inference_dtypes_
+        _canonical_lora_key_suffix extract_peft_lora_key_list verify_and_load_head_and_adapter_keys
+        extract_causal_corpus_gpu predict_openpool_two_factor_view
+        predict_rank_capped_chernoff_qda apply_supervised_zwhite_svd_cap
+        predict_openpool_multiview_from_pack
+    """)
+    bidirectional = _stage_m_definitions(bert, """
+        MultiLayerRolePooledBidirectionalReader extract_single_passage_corpus_gpu
+        predict_openpool_two_factor_view predict_r24_chernoff_qda
+        predict_openpool_multiview_from_pack
+    """).replace("spow75_l2_rows(", "stage_m_spow75_unit_l2_rows(")
+
+    def reader_source(source: str) -> str:
+        marker = "while ptr < M:"
+        if source.count(marker) != 1:
+            raise RuntimeError("Stage-M extraction loop changed")
+        lines = []
+        for line in source.splitlines():
+            lines.append(line)
+            if line.strip() == marker:
+                lines.append(" " * (len(line) - len(line.lstrip()) + 4) + "_check_batch()")
+        return textwrap.indent("\n".join(lines), "        ")
+
+    result = core + "\n\n" + CELL_STAGE_M_RUNTIME.replace(
+        "# INSERT_CAUSAL_DEFINITIONS", reader_source(causal)
+    ).replace("# INSERT_BERT_DEFINITIONS", reader_source(bidirectional))
+    ast.parse(result, filename="stage_m_offline_cell")
+    return result
+
+
+CELL_STAGE_M_RUNTIME = r"""
+_STAGE_M_MAX_BYTES = 12_000_000_000
+_STAGE_M_VRAM_BYTES = int(11.5 * 1024 ** 3)
+
+
+def batched_exact_b3_subset_marginalized_permanent(
+    U_in, groups, G_by_m=None, tau=1.0, psi_scale=1.0,
+    log_subset_prior_by_m=None, dtype=np.float64,
+    scale_singletons_by_tau=True, force_numpy_ref=False,
+):
+    return batched_exact_b3_subset_marginalized_permanent_numpy_ref(
+        U_in, groups, G_by_m=G_by_m, tau=tau, psi_scale=psi_scale,
+        log_subset_prior_by_m=log_subset_prior_by_m, dtype=dtype,
+        scale_singletons_by_tau=scale_singletons_by_tau,
+    )
+
+
+def stage_m_preflight(assets, bundle_path, use_gpu):
+    paths = {os.path.realpath(bundle_path)}
+    directories = []
+    if use_gpu:
+        directories.extend(r["path"] for r in assets["stage_m_readers"])
+        for key in ("qwen3_8b_base_dir", "qwen3_4b_base_dir"):
+            if assets.get(key):
+                directories.append(assets[key])
+        for key in ("compact_reader_dirs", "cross_encoder_twin_dirs", "xperp_observer_dirs"):
+            directories.extend(assets.get(key, ()))
+        if assets.get("qwen3_4b_rslora_ckpt"):
+            paths.add(os.path.realpath(assets["qwen3_4b_rslora_ckpt"]))
+        for directory in set(directories):
+            for parent, _, files in os.walk(directory):
+                for filename in files:
+                    if filename.lower().endswith((".safetensors", ".bin", ".pt", ".pth", ".npz")):
+                        paths.add(os.path.realpath(os.path.join(parent, filename)))
+
+    mounted_bytes = {path: os.path.getsize(path) for path in sorted(paths)}
+    total = sum(mounted_bytes.values())
+    if total >= _STAGE_M_MAX_BYTES:
+        raise ValueError(f"Mounted weights require {total:,} bytes; must be below {_STAGE_M_MAX_BYTES:,}")
+
+    report = {"mounted_bytes": total, "weight_files": len(paths), "sequential_vram_gib": 0.0}
+    if not use_gpu:
+        return report
+
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("Mounted GPU readers require CUDA; use allow_gpu_backbones=False for CPU inference")
+
+    for reader in assets["stage_m_readers"]:
+        folder = reader["path"]
+        required = ["role_head.pt", "openpool_multiview_head.npz"]
+        if reader["tag"] == "qwen3_8b":
+            required += ["adapter_config.json", "adapter_model.safetensors"]
+            if not reader.get("base_dir"):
+                raise FileNotFoundError("Missing mounted 36-layer Qwen3-8B-Base checkpoint")
+        else:
+            required += ["hf_model/config.json"]
+        for relative in required:
+            if not os.path.isfile(os.path.join(folder, relative)):
+                raise FileNotFoundError(os.path.join(folder, relative))
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    free, total_gpu = torch.cuda.mem_get_info(0)
+    ceiling = min(_STAGE_M_VRAM_BYTES, int(total_gpu))
+    if free < min(ceiling, 2 * 1024 ** 3):
+        raise MemoryError("Insufficient free CUDA memory for sequential inference")
+    torch.cuda.set_per_process_memory_fraction(ceiling / float(total_gpu), device=0)
+    torch.cuda.reset_peak_memory_stats(0)
+    report["sequential_vram_gib"] = ceiling / 1024 ** 3
+    return report
+
+
+def stage_m_release_gpu():
+    import torch
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize(0)
+        peak = torch.cuda.max_memory_reserved(0)
+        torch.cuda.empty_cache()
+        if peak > _STAGE_M_VRAM_BYTES:
+            raise MemoryError(f"CUDA peak {peak / 1024 ** 3:.3f} GiB exceeds 11.5 GiB")
+        torch.cuda.reset_peak_memory_stats(0)
+
+
+def run_stage_m_reader(reader, texts, deadline=float("inf")):
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from transformers import AutoModel, AutoTokenizer
+
+    HAS_TORCH = True
+    CLADE_GROUPS = tuple(DEFAULT_SIBLING_CLADES.values())
+    tag = reader["tag"]
+    root = reader["path"]
+    manifest = reader["manifest"]
+    if manifest.get("schema_version") != "stage_m_v1":
+        raise ValueError("Invalid Stage-M schema")
+    if not len(texts):
+        raise ValueError("Stage-M extraction requires at least one passage")
+
+    def _check_batch():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{tag}: extraction deadline exceeded")
+        if torch.cuda.max_memory_reserved(0) > _STAGE_M_VRAM_BYTES:
+            raise MemoryError(f"{tag}: sequential VRAM ceiling exceeded")
+
+    _check_batch()
+    device = torch.device("cuda:0")
+    amp_dtype = torch.float16
+    with np.load(os.path.join(root, "openpool_multiview_head.npz"), allow_pickle=False) as archive:
+        pack = {k: archive[k] for k in archive.files}
+    n_views = int(np.asarray(pack["n_views"]).reshape(-1)[0])
+    if n_views != int(manifest["n_views"]):
+        raise ValueError(f"{tag}: manifest and analytical head disagree on view count")
+    if not np.all(np.isfinite(pack["rms_oof"])) or np.any(pack["rms_oof"] <= 0):
+        raise ValueError(f"{tag}: invalid frozen head-fit RMS scales")
+    head_path = os.path.join(root, "role_head.pt")
+
+    if tag == "qwen3_8b":
+# INSERT_CAUSAL_DEFINITIONS
+        from peft import PeftModel
+        from transformers import BitsAndBytesConfig
+        from safetensors import safe_open
+
+        expected = build_reader_view_names("reader_b", (24, 30, 36), (6, 15))
+        if (
+            manifest.get("pool_mode") != "reader_b"
+            or manifest.get("layers") != [24, 30, 36]
+            or manifest.get("extra_eval_layers") != [6, 15]
+            or tuple(manifest.get("view_names", ())) != expected
+            or tuple(pack["view_names"].tolist()) != expected
+            or n_views != 12
+            or not 0 < int(manifest["z_white_dim"]) <= 384
+        ):
+            raise ValueError("Expected Qwen3-8B Reader B+ with 12 canonical views and Z_white <= 384")
+        with open(os.path.join(root, "adapter_config.json"), encoding="utf-8") as fh:
+            adapter_cfg = json.load(fh)
+        if adapter_cfg.get("use_rslora") is not True:
+            raise ValueError("Expected a rank-stabilized LoRA adapter")
+        with safe_open(os.path.join(root, "adapter_model.safetensors"), framework="pt", device="cpu") as sf:
+            adapter_keys = [key for key in sf.keys() if "lora_" in key]
+        if not adapter_keys or len(adapter_keys) != int(manifest["n_lora_tensors"]):
+            raise ValueError("Adapter tensor count mismatch")
+
+        tok = AutoTokenizer.from_pretrained(root, local_files_only=True, trust_remote_code=False)
+        if tok.pad_token_id is None:
+            tok.pad_token = tok.eos_token
+        quant = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=amp_dtype,
+        )
+        base = AutoModel.from_pretrained(
+            reader["base_dir"], local_files_only=True, trust_remote_code=False,
+            torch_dtype=amp_dtype, quantization_config=quant, device_map={"": 0},
+        )
+        peft_base = PeftModel.from_pretrained(
+            base, root, is_trainable=False, local_files_only=True, trust_remote_code=False,
+        )
+        model = CausalSelectiveHookReader(
+            peft_base, d_hidden=int(base.config.hidden_size), pool_mode="reader_b",
+            n_classes=18, include_extra_eval_layers=True,
+        )
+        if tuple(model.view_names) != expected:
+            raise ValueError("Qwen3-8B layer topology does not match Reader B+")
+        head = torch.load(head_path, map_location="cpu", weights_only=True)
+        verify_and_load_head_and_adapter_keys(model, head, expected_lora_keys=adapter_keys)
+        model.move_head_to(device)
+        align_causal_reader_inference_dtypes_(model, amp_dtype, float32_dtype=torch.float32)
+        model.eval()
+        _check_batch()
+        try:
+            scores, pairs, views, lengths = extract_causal_corpus_gpu(
+                model, tok, texts, device, amp_dtype, True, batch_size=8, max_len=384,
+            )
+        finally:
+            for hook in model._hooks:
+                hook.remove()
+        prediction = predict_openpool_multiview_from_pack(
+            pack, [x.astype(np.float32) for x in views], scores, pairs,
+        )
+        logits = prediction["logits_ens"]
+        pair_logits = prediction["P_pairs28_ens"]
+        z_white = prediction["Z_white"]
+        if z_white.shape[1] > 384:
+            raise ValueError("Qwen3-8B supervised SVD cap exceeded")
+    elif tag in ("modernbert_base", "roberta_base"):
+# INSERT_BERT_DEFINITIONS
+        hf_dir = os.path.join(root, "hf_model")
+        if manifest.get("rms_oof_frozen_head_fit_only") is False:
+            raise ValueError("Stage-M BERT requires frozen head-fit normalization")
+        tok = AutoTokenizer.from_pretrained(hf_dir, local_files_only=True, trust_remote_code=False)
+        base = AutoModel.from_pretrained(
+            hf_dir, local_files_only=True, trust_remote_code=False, torch_dtype=amp_dtype,
+        )
+        if hasattr(base.config, "reference_compile"):
+            base.config.reference_compile = False
+
+        # Training exports NumPy boolean lookup tables alongside tensor state.
+        reconstruct = np.core.multiarray._reconstruct
+        with torch.serialization.safe_globals([
+            reconstruct, np.ndarray, np.dtype, type(np.dtype(np.bool_)),
+        ]):
+            head = torch.load(head_path, map_location="cpu", weights_only=True)
+        if int(head["n_classes"]) != 18 or int(head["n_views"]) != n_views:
+            raise ValueError(f"{tag}: invalid role head dimensions")
+        model = MultiLayerRolePooledBidirectionalReader(
+            base, d_hidden=int(head["d_hidden"]), is_func_lut=head["is_func_lut"],
+            is_punct_lut=head["is_punct_lut"], n_classes=18,
+            d_emb=int(head["d_emb"]), pool_mode=str(head["pool_mode"]),
+        )
+        missing, unexpected = model.load_state_dict(head["head_state_dict"], strict=False)
+        if unexpected or any(not key.startswith("base.") for key in missing):
+            raise ValueError(f"{tag}: incomplete role head state")
+        model.to(device).eval()
+        _check_batch()
+        scores, views, lengths = extract_single_passage_corpus_gpu(
+            model, tok, texts, device, amp_dtype, True, batch_size=8, max_len=384,
+        )
+        prediction = predict_openpool_multiview_from_pack(
+            pack, [x.astype(np.float32) for x in views], scores,
+        )
+        logits = prediction["comp_logits_fused"]
+        pair_logits = prediction["P_comp_28"]
+        z_white = prediction["Z_white_comp"]
+    else:
+        raise ValueError(f"Unsupported Stage-M reader {tag!r}")
+
+    _check_batch()
+    if (
+        logits.shape != (len(texts), 18)
+        or pair_logits.shape != (len(texts), 28)
+        or z_white.shape != (len(texts), int(manifest["z_white_dim"]))
+        or not all(np.isfinite(x).all() for x in (logits, pair_logits, z_white))
+    ):
+        raise ValueError(f"{tag}: invalid Stage-M output")
+    return {
+        "tag": tag, "logits": logits.astype(np.float64),
+        "P_pairs28": pair_logits, "Z_white": z_white, "tok_len": lengths,
+    }
+
+
+def stage_m_calibration_rows(train_csv):
+    if not train_csv:
+        return {"texts": [], "y": np.empty(0, dtype=np.int64), "pids": np.empty(0, dtype=str)}
+    with open(train_csv, encoding="utf-8-sig", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    labels = {name: i for i, name in enumerate(SORTED_18_MODELS)}
+    if any(not row.get("prompt_id") or row.get("model") not in labels for row in rows):
+        raise ValueError("Stage-M calibration requires labeled train.csv with prompt_id")
+    return {
+        "texts": sanitize_test_texts([row["text"] for row in rows]),
+        "y": np.asarray([labels[row["model"]] for row in rows], dtype=np.int64),
+        "pids": np.asarray([row["prompt_id"] for row in rows], dtype=str),
+    }
+
+
+def stage_m_fuse_exact_b3(outputs, calibration, groups, remaining):
+    y, pids = calibration["y"], calibration["pids"]
+    n_train = len(y)
+    logits = [out["logits"] for out in outputs]
+    raw = np.mean(np.stack(logits), axis=0, dtype=np.float64)
+    raw -= raw.mean(axis=1, keepdims=True)
+    unique_prompts = np.unique(pids)
+    if len(unique_prompts) < 6:
+        return raw[n_train:], {}, {
+            "calibration": "frozen_openpool_only", "gamma": 0.0, "partial_qda": False,
+        }
+
+    rng = np.random.default_rng(270528)
+    held_out = rng.permutation(unique_prompts)[:max(1, len(unique_prompts) // 5)]
+    va = np.flatnonzero(np.isin(pids, held_out))
+    tr = np.flatnonzero(~np.isin(pids, held_out))
+    if len(np.unique(y[tr])) != 18:
+        raise ValueError("Stage-M fitting partition must cover all 18 classes")
+
+    models = {}
+    order = []
+    for index, output in enumerate(outputs):
+        remaining("Stage-M prompt-disjoint OOF fitting", 30.0)
+        name = f"{index}_{output['tag']}"
+        order.append(name)
+        model = ExactTwoFactorLOOEMModel(n_classes=18, max_pca_dim=384)
+        model.fit_with_oof(output["Z_white"][tr], y[tr], pids[tr], n_oof_splits=5)
+        models[name] = model
+
+    priors = np.full(len(order), 1.0 / len(order))
+    weights = {}
+    for partial, attr in ((False, "oof_b3_bins_"), (True, "oof_b3_pqda_bins_")):
+        remaining("Stage-M five-bin EB simplex", 20.0)
+        weights[partial] = fit_degree_binned_eb_stacker(
+            models, order, y[tr], prior_weights=priors, oof_attr=attr,
+        )["weights"]
+
+    def predict(rows, layout, partial):
+        unary = np.zeros((len(rows), 18), dtype=np.float64)
+        grams = {}
+        degree_rows = defaultdict(list)
+        for group in layout:
+            if len(group):
+                degree_rows[len(group)].extend(group)
+        for j, name in enumerate(order):
+            coefficients = {}
+            for m in degree_rows:
+                w, beta = weights[partial][degree_bin_key(m)]
+                coefficients[m] = float(w[j]) * float(beta)
+            if not any(value > 0.0 for value in coefficients.values()):
+                continue
+            u, g = models[name].compute_exact_b3_unary_and_gram(
+                outputs[j]["Z_white"][rows], layout,
+                use_temp=True, use_qda_m18=True, use_qda_partial=partial,
+            )
+            for m, indices in degree_rows.items():
+                coefficient = coefficients[m]
+                if coefficient <= 0.0:
+                    continue
+                unary[indices] += coefficient * u[indices]
+                if 2 <= m < 18:
+                    if m not in grams:
+                        grams[m] = np.zeros((18, 18), dtype=np.float64)
+                    grams[m] += coefficient * g[m]
+        unary -= unary.mean(axis=1, keepdims=True)
+        return unary, grams
+
+    val_groups = ExactTwoFactorLOOEMModel._build_deterministic_degree_bin_subgroups(
+        pids[va], target_sz=8, min_sz=2, salt=0xB305,
+    )
+    baseline = raw[va] / 0.55
+    val_labels = y[va]
+    row_idx = np.arange(len(va))
+    best_loss, best_gamma, best_partial = float("inf"), 0.0, False
+    for partial in (False, True):
+        remaining("Stage-M held-out partial QDA gate", 15.0)
+        eb, grams = predict(va, val_groups, partial)
+
+        def objective(gamma):
+            scores = (1.0 - gamma) * baseline + gamma * eb
+            return -float(np.mean(log_softmax(scores, axis=1)[row_idx, val_labels]))
+
+        # The full convex interval includes the pure empirical-Bayes endpoint.
+        opt = minimize_scalar(objective, bounds=(0.0, 1.0), method="bounded")
+        gamma = min((0.0, float(opt.x), 1.0), key=objective)
+        mixed = (1.0 - gamma) * baseline + gamma * eb
+        marginal = batched_exact_b3_subset_marginalized_permanent(
+            mixed, val_groups, {m: gamma * g for m, g in grams.items()},
+            tau=1.0, psi_scale=1.0, dtype=np.float64,
+        )
+        loss = -float(np.mean(np.log(np.maximum(marginal[row_idx, val_labels], 1e-300))))
+        if loss < best_loss - (3e-4 if partial else 0.0):
+            best_loss, best_gamma, best_partial = loss, gamma, partial
+
+    remaining("Stage-M evaluation projection", 10.0)
+    test_rows = np.arange(n_train, len(raw))
+    eb, grams = predict(test_rows, groups, best_partial)
+    fused = (1.0 - best_gamma) * raw[test_rows] + 0.55 * best_gamma * eb
+    for group in groups:
+        if len(group) == 1:
+            fused[group] = (1.0 - best_gamma) * raw[test_rows[group]] + best_gamma * eb[group]
+    return fused, {m: 0.55 * best_gamma * g for m, g in grams.items()}, {
+        "calibration": "prompt_disjoint_train_val",
+        "gamma": best_gamma,
+        "partial_qda": best_partial,
+        "validation_nll": best_loss,
+        "n_fit": int(len(tr)),
+        "n_val": int(len(va)),
+        "degree_weights": {
+            key: {"weights": w.tolist(), "beta": float(beta)}
+            for key, (w, beta) in weights[best_partial].items() if key != "m13_18"
+        },
+    }
 """
 
 
@@ -2343,6 +2914,8 @@ def build_notebook(out_path: str = OUT_NB_PATH) -> Dict[str, Any]:
             _code_cell(CELL_5_GPU_LEAN_TRIAD),
             _md_cell("## 5. Dynamic Partial-Clade (`2 <= k <= 5`) Hodge/Helmert Router & Menon-2013 Macro-Balanced-Accuracy Injective Decoder"),
             _code_cell(CELL_6_DECODER),
+            _md_cell("## Stage-M offline readers, five-bin empirical Bayes and exact float64 B3"),
+            _code_cell(_stage_m_notebook_cell()),
             _md_cell("## 6. End-to-End Offline Inference Pipeline & `./submission.parquet` Schema Validator"),
             _code_cell(CELL_7_MAIN_PIPELINE),
             _code_cell(CELL_8_ENTRYPOINT),
